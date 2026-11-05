@@ -220,6 +220,12 @@ must be issued to this gateway's client: its `azp` or `aud` must contain
 the gateway `client_id`. A token minted for a different client in the
 same realm is rejected with `401`.
 
+When API keys are enabled, a Bearer token whose payload has
+`typ: Offline` is an API key: it is exchanged as in 3.3, not checked
+against the JWKS. MCP paths (3.4) and WebSocket upgrades are the
+exception: they do not accept API keys, check the key as a JWT like
+any bearer token and answer `401`.
+
 Bearer auth is enabled by the operator config flag
 `enable_bearer_token` (defaults to enabled).
 
@@ -232,8 +238,28 @@ key once via `/oauth/consent` → `/oauth/offline` →
 
 - HTTP header `api-key: <key>` (preferred), or
 - HTTP header `x-api-key: <key>` (common variant), or
+- HTTP header `Authorization: Bearer <key>` (for clients that only
+  send bearer tokens), or
 - Query parameter `?auth-api-key=<key>` (least preferred — the value
   ends up in proxy logs).
+
+The gateway checks `Authorization` first, so a client can send the key
+there and its upstream's own `api-key` or `x-api-key` alongside it.
+
+After a successful exchange on an authenticated route, the gateway
+removes the key from the request: the upstream receives only the access
+token in `Authorization`, never the key. Requests to excluded paths
+are not exchanged and are forwarded with the key unchanged. When the
+exchange fails, a key from `Authorization` gets `401` (`302` to
+`/oauth/login` for browser navigations); a key from `api-key`,
+`x-api-key` or the query is left in place and the request goes on to
+the other auth modes.
+
+MCP paths (3.4) and WebSocket upgrades do not accept API keys. A key in
+`api-key`, `x-api-key` or the query is ignored and forwarded unchanged;
+a key in `Authorization` is checked as a JWT and gets `401`.
+Authenticate those requests with a bearer JWT (3.2), or on WebSocket
+with a session cookie.
 
 API-key auth is enabled by the operator config flag `enable_api_key`
 (defaults to disabled for security).
@@ -242,7 +268,9 @@ API-key auth is enabled by the operator config flag `enable_api_key`
 
 On a cluster with an `mcp` block, requests to `mcp.path` and below
 skip the three modes above. Only `Authorization: Bearer <jwt>` counts;
-cookies and API keys are ignored and the gateway never redirects. The
+cookies and API keys are ignored and the gateway never redirects. An
+API key sent as `Authorization: Bearer` is not exchanged here: it fails
+JWT validation and gets the `invalid_token` `401` below. The
 token must be signed by the cluster's provider and unexpired, and its
 `aud` must contain `mcp.resource`; it may be issued to any client of
 the realm.
@@ -418,16 +446,35 @@ x-api-key: <api-key>
 ```
 
 ```
+Authorization: Bearer <api-key>
+```
+
+```
 GET /api/whatever?auth-api-key=<api-key>
 ```
 
 Headers are strongly preferred over the query parameter — query
 parameters end up in proxy logs and `Referer` headers. Use the query
-form only when the client cannot set custom headers.
+form only when the client cannot set custom headers. Use the
+`Authorization` form when the client can only send a bearer token; the
+gateway recognises the key there by its `typ: Offline` claim.
 
 The gateway exchanges the API key for a fresh access token internally
 on each request (cached for the access token's lifetime). No session
 cookie is set.
+
+After a successful exchange the gateway removes the key from the
+request; the upstream receives only the access token in
+`Authorization`. Excluded paths are forwarded with the key unchanged.
+When the exchange fails, a key from `Authorization` gets `401` (`302`
+to `/oauth/login` for browser navigations); a key from `api-key`,
+`x-api-key` or the query is left in place and the request goes on to
+the other auth modes.
+
+MCP paths and WebSocket upgrades do not accept API keys: a key in
+`api-key`, `x-api-key` or the query is ignored and forwarded unchanged,
+and a key in `Authorization` is checked as a JWT and gets `401`. Use a
+bearer JWT there (3.2, 3.4).
 
 ### 7.3 Revoking an API key
 

@@ -439,11 +439,11 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 
 	// Check for API token (refresh token) if enabled
 	if f.config.EnableAPIKey && f.config.EnableBearerToken {
-		apiToken := f.extractAPIToken(header)
+		apiToken, source := f.extractAPIToken(header)
 		if apiToken != "" {
 			f.logger.Debug("API token found",
 				zap.Int("token_length", len(apiToken)),
-				zap.Bool("from_query", f.isAPITokenFromQuery(header)),
+				zap.String("source", string(source)),
 				zap.String("trace_id", traceID))
 
 			// Resolve provider handler for this cluster
@@ -466,7 +466,14 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 				f.logger.Debug("Failed to exchange API token for access token",
 					zap.String("trace_id", traceID),
 					zap.Error(err))
-				// Don't fail here, let it continue to check for other auth methods
+				// An offline token taken from Authorization is refused here:
+				// the bearer branch would check an HS512 refresh token against
+				// JWKS. A key from api-key, x-api-key or the query may belong
+				// to the upstream, so let it continue to the other auth methods,
+				// even when Authorization carries the same non-offline token.
+				if source == apiKeyFromBearer {
+					return f.handleUnauthenticatedRequest(header, path, traceID, err, "Invalid offline token")
+				}
 			} else {
 				// Record API key authentication success
 				metrics.RecordAPIKeyAuth("success", "")
@@ -475,8 +482,14 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 				f.logger.Debug("Successfully exchanged API token for access token",
 					zap.String("trace_id", traceID))
 
-				// If API token came from query parameter, create session and redirect
-				if f.isAPITokenFromQuery(header) {
+				// Keep the consumed key away from the upstream.
+				f.scrubAPIToken(header, apiToken)
+
+				// A key taken from the query parameter logs a browser in: create
+				// a session and redirect to the URL without the key, unless the
+				// URL asks for redirect=false. A key from a header is forwarded
+				// even when the URL also carries an auth-api-key.
+				if source == apiKeyFromQuery && !strings.Contains(path, "redirect=false") {
 					// Validate the access token to get user info
 					sess, err := apiHandler.ValidateBearerToken(ctx, accessToken)
 					if err != nil {
@@ -520,7 +533,7 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 						}
 					}
 				} else {
-					// API token from header, just inject as bearer token
+					// No redirect: inject the access token as a bearer token
 					header.Set("authorization", "Bearer "+accessToken)
 				}
 			}

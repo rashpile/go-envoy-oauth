@@ -173,6 +173,11 @@ http_filters:
             exclude: true
 ```
 
+**Unreleased**
+
+- API keys (offline tokens) are also accepted as `Authorization: Bearer <key>`, besides `api-key`, `x-api-key` and `?auth-api-key=`. The gateway recognises the key by its `typ: Offline` claim, exchanges it like the other forms and does not check it against the JWKS; a failed exchange answers `401` (`302` to login for browser navigations). The `Authorization` form is checked first, so a client can send its upstream's own `api-key`/`x-api-key` alongside it. MCP paths and WebSocket upgrades do not accept API keys: there a key in `Authorization` is checked as a JWT and gets `401`.
+- Upstreams no longer receive the consumed API key. After a successful exchange on an authenticated route the gateway removes the `api-key`/`x-api-key` header holding the key and the `auth-api-key` query parameter (also with `redirect=false`); the upstream gets only the access token. Excluded paths forward the key unchanged, and so do MCP paths and WebSocket upgrades for an `api-key`/`x-api-key`/query key, which they ignore. When the exchange of an `api-key`/`x-api-key`/query key fails, the key is left in place and the request goes on to the other auth modes. Only a key taken from the query sets a session cookie and redirects; a key sent in a header is forwarded even when the URL also has an `auth-api-key` parameter.
+
 **Changes in 1.1.0**
 
 Security fixes from the October 2026 audit (Gitea issues #3, #8, #10–#13). They change behavior operators can see:
@@ -222,7 +227,7 @@ clusters:
 - `scopes` (optional) tells MCP clients which scopes to request: it is published as `scopes_supported` and as `scope="openid profile"` in both `401` challenges. Without it, clients such as claude.ai request every scope the authorization server lists, and Keycloak refuses the whole request with `Invalid scopes` unless each one is assigned to the client. The gateway does not check the token's `scope` claim; the list is only a hint. Each entry must be an RFC 6749 scope token, without duplicates.
 - On Keycloak, every listed scope must be assigned to the MCP client (Default or Optional), or Keycloak answers `Invalid scopes`. Use `openid profile`: `profile` gives `preferred_username`, and `sub` comes from the client's Default `basic` scope without a request. Do not list `offline_access`: the MCP authorization spec says resource servers SHOULD NOT, because a refresh token is not a resource requirement. Clients add it themselves when the authorization server lists it (Claude does with Keycloak), so keep it assigned to the client as an Optional scope.
 - A path that starts with `path` but has `;`, `//`, `\`, dot-segments or encoded separators (for example `/mcp/..;/admin`) is answered `400` and never forwarded.
-- On `path` and below, only `Authorization: Bearer` is accepted. Session cookies and API keys are not consulted, and the gateway never redirects. `exclude_paths` cannot open this path.
+- On `path` and below, only `Authorization: Bearer` is accepted. Session cookies and API keys are not consulted, and the gateway never redirects. An API key sent as `Authorization: Bearer` is checked as a JWT and rejected with `401`. `exclude_paths` cannot open this path.
 - The token must be signed by the cluster's provider, unexpired, and its `aud` must contain `resource`. Its `azp` may be any client of the realm, so one public client per resource with an audience mapper is enough.
 - `allowed_users` applies as usual and defaults to deny, so set it (for example `["*"]`). The token needs a `preferred_username` claim.
 - The token needs a `sub` claim; the user ID passed upstream is built from it. On Keycloak 25 and later, `sub` comes from the `basic` client scope, so assign `basic` to the MCP client as a Default scope. Without it every token is rejected with `error_description="token has no sub claim"`.

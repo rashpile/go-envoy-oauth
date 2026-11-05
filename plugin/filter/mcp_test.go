@@ -748,12 +748,21 @@ func decodeAndWait(t *testing.T, f *Filter, hdr api.RequestHeaderMap, dec *captu
 	return api.LocalReply
 }
 
-// blockingHandler holds token validation until release is closed, standing in
-// for a JWKS fetch that has to go through this same Envoy.
+// blockingHandler holds token validation and the refresh-token exchange until
+// release is closed, standing in for a JWKS fetch or a token-endpoint call
+// that has to go through this same Envoy.
 type blockingHandler struct {
 	mockOAuthHandler
 	release chan struct{}
 	sess    *session.Session
+}
+
+// blockedAccessToken is what blockingHandler.ExchangeRefreshToken returns.
+const blockedAccessToken = "blocked-access"
+
+func (h *blockingHandler) ExchangeRefreshToken(_ context.Context, _ string) (string, error) {
+	<-h.release
+	return blockedAccessToken, nil
 }
 
 func (h *blockingHandler) ValidateBearerTokenForResource(_ context.Context, _, _ string) (*session.Session, error) {
@@ -782,11 +791,21 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 		path      string
 		headers   map[string]string
 		configure func(f *Filter)
+		// wantAuthorization, when set, is the authorization header the
+		// request must carry after it continues.
+		wantAuthorization string
 	}{
 		{name: "mcp path", path: "/mcp"},
 		{name: "plain bearer path", path: "/lessons", configure: noMCP},
 		{name: "websocket upgrade with bearer", path: "/ws", configure: noMCP,
 			headers: map[string]string{"connection": "Upgrade", "upgrade": "websocket"}},
+		{name: "offline bearer api key exchange", path: "/lessons",
+			configure: func(f *Filter) {
+				noMCP(f)
+				f.config.EnableAPIKey = true
+			},
+			headers:           map[string]string{"authorization": "Bearer " + offlineJWT("Offline")},
+			wantAuthorization: "Bearer " + blockedAccessToken},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -809,7 +828,7 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 				}
 			case <-time.After(time.Second):
 				close(h.release)
-				t.Fatal("DecodeHeaders blocked on token validation: it must run off the request thread")
+				t.Fatal("DecodeHeaders blocked on token validation or exchange: it must run off the request thread")
 			}
 
 			close(h.release)
@@ -823,6 +842,11 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 			}
 			if got, _ := hdr.Get("X-User-Username"); got != "alice" {
 				t.Errorf("X-User-Username = %q, want alice", got)
+			}
+			if tc.wantAuthorization != "" {
+				if got, _ := hdr.Get("authorization"); got != tc.wantAuthorization {
+					t.Errorf("authorization = %q, want %q", got, tc.wantAuthorization)
+				}
 			}
 		})
 	}

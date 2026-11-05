@@ -112,7 +112,7 @@ func (f *Filter) DecodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 		return f.recordAndSendLocalReply(503, "Identity provider unavailable",
 			createAuthErrorHeaders(), -1, "provider_unavailable")
 	}
-	if f.hasBearerToken(header) || (f.config.EnableAPIKey && f.config.EnableBearerToken && f.extractAPIToken(header) != "") {
+	if f.hasBearerToken(header) || f.hasAPIToken(header) {
 		return f.handleAsyncDecodeHeaders(header, path, traceID, f.handleDecodeHeaders)
 	}
 	return f.handleDecodeHeaders(context.Background(), header, path, traceID)
@@ -124,4 +124,15 @@ func (f *Filter) DecodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 // a worker blocked on a request it would have to serve itself hangs Envoy.
 func (f *Filter) hasBearerToken(header api.RequestHeaderMap) bool {
 	return f.config.EnableBearerToken && f.extractBearerToken(header) != ""
+}
+
+// hasAPIToken reports whether the request carries an API key the filter would
+// exchange. The exchange calls the IdP's token endpoint, so it must not run on
+// the worker thread either.
+func (f *Filter) hasAPIToken(header api.RequestHeaderMap) bool {
+	if !f.config.EnableAPIKey || !f.config.EnableBearerToken {
+		return false
+	}
+	token, _ := f.extractAPIToken(header)
+	return token != ""
 }

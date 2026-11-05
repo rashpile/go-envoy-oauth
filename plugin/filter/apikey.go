@@ -1,6 +1,8 @@
 package filter
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -136,15 +138,59 @@ func (f *Filter) handleOfflineCallback(header api.RequestHeaderMap, path string)
 	return api.Running
 }
 
-func (f *Filter) extractAPIToken(header api.RequestHeaderMap) string {
-	// Check API-KEY header first
+// isOfflineToken reports whether token is a Keycloak offline token: a JWT
+// whose payload carries typ "Offline". The signature is not checked: Keycloak
+// signs refresh and offline tokens with a realm secret (HS512) that is not in
+// the JWKS, so the gateway cannot verify it. Keycloak validates the token when
+// the gateway exchanges it for an access token.
+func isOfflineToken(token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return false
+	}
+	return claims.Typ == "Offline"
+}
+
+// apiKeySource names where extractAPIToken found the API key. Decisions that
+// depend on the source use it instead of looking at the request again: the
+// request may carry a key in several places, and only one is consumed.
+type apiKeySource string
+
+const (
+	apiKeyFromBearer  apiKeySource = "authorization"
+	apiKeyFromAPIKey  apiKeySource = "api-key"
+	apiKeyFromXAPIKey apiKeySource = "x-api-key"
+	apiKeyFromQuery   apiKeySource = "query"
+)
+
+// extractAPIToken returns the API key the gateway should exchange and where
+// it found it, or "" and "" when the request carries none.
+func (f *Filter) extractAPIToken(header api.RequestHeaderMap) (string, apiKeySource) {
+	// An offline token in Authorization: Bearer can only be meant for the
+	// gateway, so it wins over api-key and x-api-key, which may carry the
+	// upstream's own key.
+	if bearer := f.extractBearerToken(header); bearer != "" && isOfflineToken(bearer) {
+		return bearer, apiKeyFromBearer
+	}
+
+	// Check API-KEY header
 	if apiKey, _ := header.Get("api-key"); apiKey != "" {
-		return apiKey
+		return apiKey, apiKeyFromAPIKey
 	}
 
 	// Also check X-API-KEY header (common variation)
 	if apiKey, _ := header.Get("x-api-key"); apiKey != "" {
-		return apiKey
+		return apiKey, apiKeyFromXAPIKey
 	}
 
 	// Check query parameter
@@ -156,20 +202,53 @@ func (f *Filter) extractAPIToken(header api.RequestHeaderMap) string {
 			values, err := url.ParseQuery(query)
 			if err == nil {
 				if apiKey := values.Get("auth-api-key"); apiKey != "" {
-					return apiKey
+					return apiKey, apiKeyFromQuery
 				}
 			}
 		}
 	}
 
-	return ""
+	return "", ""
 }
 
-// isAPITokenFromQuery checks if API token came from query parameter
-func (f *Filter) isAPITokenFromQuery(header api.RequestHeaderMap) bool {
-	path, _ := header.Get(":path")
-	if path == "" {
-		return false
+// scrubAPIToken removes the consumed API key from the request so the upstream
+// never sees it. api-key and x-api-key are removed only when they hold token:
+// the other header may carry the upstream's own key. authorization needs no
+// scrub, it is overwritten with the access token.
+func (f *Filter) scrubAPIToken(header api.RequestHeaderMap, token string) {
+	for _, name := range []string{"api-key", "x-api-key"} {
+		if value, _ := header.Get(name); value == token {
+			header.Del(name)
+		}
 	}
-	return strings.Contains(path, "auth-api-key=") && !strings.Contains(path, "redirect=false")
+	path, _ := header.Get(":path")
+	if clean := removeRawQueryParam(path, "auth-api-key", token); clean != path {
+		header.Set(":path", clean)
+	}
+}
+
+// removeRawQueryParam drops the query segments of path whose unescaped key is
+// name and unescaped value is value. Every other byte is kept as it was:
+// unlike removeQueryParam, the query is never re-encoded or reordered, so the
+// result can be forwarded upstream. A segment that fails to unescape is kept.
+func removeRawQueryParam(path, name, value string) string {
+	idx := strings.Index(path, "?")
+	if idx < 0 {
+		return path
+	}
+	segments := strings.Split(path[idx+1:], "&")
+	kept := segments[:0]
+	for _, segment := range segments {
+		rawKey, rawValue, _ := strings.Cut(segment, "=")
+		key, keyErr := url.QueryUnescape(rawKey)
+		val, valErr := url.QueryUnescape(rawValue)
+		if keyErr == nil && valErr == nil && key == name && val == value {
+			continue
+		}
+		kept = append(kept, segment)
+	}
+	if len(kept) == 0 {
+		return path[:idx]
+	}
+	return path[:idx+1] + strings.Join(kept, "&")
 }

@@ -82,7 +82,7 @@ When `enable_api_key: false` or omitted, the three endpoints above return `404`.
 
 **Send the token directly to the gateway on every request.** The gateway exchanges it for a short-lived access token internally (cached for the access token's lifetime); clients do not call the IdP's `/token` endpoint themselves.
 
-Three acceptance methods, in order of preference:
+Four acceptance methods, in order of preference:
 
 ```
 api-key: <your-token>
@@ -93,10 +93,18 @@ x-api-key: <your-token>
 ```
 
 ```
+Authorization: Bearer <your-token>
+```
+
+```
 GET /your-path?auth-api-key=<your-token>
 ```
 
-Headers are strongly preferred — query parameters end up in proxy logs and `Referer` headers. Use the query form only when the client cannot set custom headers.
+Headers are strongly preferred — query parameters end up in proxy logs and `Referer` headers. Use the query form only when the client cannot set custom headers. Use the `Authorization` form when the client can only send a bearer token: the gateway recognises the key there by its `typ: Offline` claim and checks it first, so the client can send its upstream's own `api-key`/`x-api-key` alongside it. A key in `Authorization` whose exchange fails gets `401` (`302` to `/oauth/login` for browser navigations).
+
+After a successful exchange on an authenticated route the gateway removes the key from the request (the `api-key`/`x-api-key` header holding it, or the `auth-api-key` query parameter); the upstream receives only the access token in `Authorization`. Excluded paths are forwarded with the key unchanged. When the exchange of a key from `api-key`, `x-api-key` or the query fails, the key is left in place and the request goes on to the other auth modes.
+
+MCP paths and WebSocket upgrades do not accept API keys. There a key in `api-key`, `x-api-key` or the query is ignored and forwarded unchanged, and a key in `Authorization` is checked as a JWT and gets `401`. Authenticate those requests with a bearer JWT, or on WebSocket with a session cookie.
 
 **Canonical reference:** [`plugin/filter/llms.txt`](../plugin/filter/llms.txt) §3.3 (Auth modes — Offline-token / API key) and §7.2 (Using the API key).
 
@@ -108,6 +116,9 @@ curl -H "api-key: $API_KEY" https://your-gateway/api/resource
 
 # Common variant
 curl -H "x-api-key: $API_KEY" https://your-gateway/api/resource
+
+# Bearer form (clients that only send bearer tokens)
+curl -H "Authorization: Bearer $API_KEY" https://your-gateway/api/resource
 
 # Query parameter (last resort)
 curl "https://your-gateway/api/resource?auth-api-key=$API_KEY"
@@ -214,7 +225,7 @@ print(r.json())
 The offline token feature is implemented in:
 
 - **`plugin/oauth/offline_handler.go`** — Core logic for the offline token issuance flow.
-- **`plugin/filter/apikey.go`** — Route handlers for the three `/oauth/*` endpoints; `extractAPIToken` defines the `api-key` / `x-api-key` / `?auth-api-key=` acceptance order.
+- **`plugin/filter/apikey.go`** — Route handlers for the three `/oauth/*` endpoints; `extractAPIToken` defines the acceptance order (an offline token in `Authorization: Bearer` first, then `api-key` / `x-api-key` / `?auth-api-key=`); `scrubAPIToken` removes the consumed key from the forwarded request.
 - **`plugin/filter/filter.go`** — Filter integration and routing.
 - **`plugin/oauth/handler.go`** — OAuth handler extensions used by the offline flow.
 
