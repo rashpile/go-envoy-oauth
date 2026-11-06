@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -104,6 +105,10 @@ type ClientConfig struct {
 	AllowedUsers          []string   `yaml:"allowed_users,omitempty"` // Per-client allowed users
 	Provider              string     `yaml:"provider,omitempty"`      // Named provider reference; empty means use default_provider
 	MCP                   *MCPConfig `yaml:"mcp,omitempty"`           // OAuth protected resource (RFC 9728) on this client
+
+	// RequestHeaders are added to every request Envoy forwards to this
+	// client's upstream, replacing an inbound header of the same name.
+	RequestHeaders map[string]string `yaml:"request_headers,omitempty"`
 }
 
 // MCPConfig marks a client path as an OAuth protected resource: the filter
@@ -225,6 +230,161 @@ func validateClientMCP(client ClientConfig) error {
 	}
 	if path != strings.TrimRight(u.Path, "/") {
 		return fmt.Errorf("client %q: mcp.path %q must equal the path of mcp.resource %q", client.ID, mcp.Path, mcp.Resource)
+	}
+	return nil
+}
+
+// identityHeaderNames (lowercase) are the headers the OAuth filter sets on
+// authenticated requests: the names createHTTPConnectionManager configures
+// plus the filter defaults X-User-Username and X-Auth-Provider, all in the
+// filter's default remove_headers. A configured value would replace the
+// identity the filter vouches for.
+var identityHeaderNames = map[string]struct{}{
+	strings.ToLower(userIDHeaderName):       {},
+	strings.ToLower(userEmailHeaderName):    {},
+	strings.ToLower(userUsernameHeaderName): {},
+	"x-user-username":                       {},
+	strings.ToLower(authProviderHeaderName): {},
+}
+
+// hopByHopHeaderNames are framing and hop-by-hop headers. Overwriting them on
+// every request breaks WebSocket upgrades or desyncs pooled HTTP/1.1
+// upstream connections.
+var hopByHopHeaderNames = map[string]struct{}{
+	"content-length":    {},
+	"transfer-encoding": {},
+	"connection":        {},
+	"upgrade":           {},
+	"te":                {},
+	"keep-alive":        {},
+	"proxy-connection":  {},
+}
+
+// isHeaderToken reports whether s is an RFC 7230 token (1*tchar): letters,
+// digits and !#$%&'*+-.^_`|~.
+func isHeaderToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateClientRequestHeaders checks a client's request_headers: names Envoy
+// may set and that do not clash with what the gateway sets itself, and values
+// that are non-empty and free of control characters. Errors name the header
+// but never print its value, which is often a secret.
+func validateClientRequestHeaders(client ClientConfig) error {
+	if len(client.RequestHeaders) == 0 {
+		return nil
+	}
+	// Sorted so duplicates and the reported error are deterministic.
+	names := make([]string, 0, len(client.RequestHeaders))
+	for name := range client.RequestHeaders {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	seen := make(map[string]string, len(names))
+	for _, name := range names {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(name, ":") {
+			return fmt.Errorf("client %q: request_headers %q: pseudo-headers cannot be set", client.ID, name)
+		}
+		if !isHeaderToken(name) {
+			return fmt.Errorf("client %q: request_headers %q is not a valid header name", client.ID, name)
+		}
+		if lower == "host" {
+			return fmt.Errorf("client %q: request_headers %q cannot be set, use host_rewrite", client.ID, name)
+		}
+		if _, ok := identityHeaderNames[lower]; ok {
+			return fmt.Errorf("client %q: request_headers %q is an identity header set by the OAuth filter", client.ID, name)
+		}
+		if _, ok := hopByHopHeaderNames[lower]; ok {
+			return fmt.Errorf("client %q: request_headers %q is a framing or hop-by-hop header", client.ID, name)
+		}
+		if lower == "authorization" && client.AddToken {
+			return fmt.Errorf("client %q: request_headers %q conflicts with add_token, which also sets Authorization", client.ID, name)
+		}
+		if prev, ok := seen[lower]; ok {
+			return fmt.Errorf("client %q: request_headers %q and %q name the same header", client.ID, prev, name)
+		}
+		seen[lower] = name
+
+		value := client.RequestHeaders[name]
+		if value == "" {
+			return fmt.Errorf("client %q: request_headers %q has an empty value", client.ID, name)
+		}
+		for i := 0; i < len(value); i++ {
+			if c := value[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+				return fmt.Errorf("client %q: request_headers %q value contains a control character", client.ID, name)
+			}
+		}
+	}
+	return nil
+}
+
+// checkRequestHeaderEnv fails when a request_headers value of an enabled
+// client references an environment variable that is unset or empty, so the
+// upstream never gets "Bearer " without the secret. LoadConfig expands
+// variables over the whole file before parsing, which loses the references,
+// so this parses the raw file a second time and matches its clients to
+// cfg.Clients by index. Configs without request_headers skip the check.
+func checkRequestHeaderEnv(raw []byte, cfg *GatewayConfig) error {
+	used := false
+	for _, client := range cfg.Clients {
+		if client.IsEnabled() && len(client.RequestHeaders) > 0 {
+			used = true
+			break
+		}
+	}
+	if !used {
+		return nil
+	}
+
+	var rawConfig struct {
+		Clients []struct {
+			RequestHeaders map[string]string `yaml:"request_headers"`
+		} `yaml:"clients"`
+	}
+	if err := yaml.Unmarshal(raw, &rawConfig); err != nil {
+		return fmt.Errorf("failed to parse config before variable expansion (quote values that contain ${VAR} inside { } or [ ]): %w", err)
+	}
+
+	for i, rawClient := range rawConfig.Clients {
+		if i >= len(cfg.Clients) {
+			break
+		}
+		// Read from the expanded config, so a raw "enabled: ${X}" works.
+		if !cfg.Clients[i].IsEnabled() {
+			continue
+		}
+		// Sorted so the reported error is deterministic.
+		names := make([]string, 0, len(rawClient.RequestHeaders))
+		for name := range rawClient.RequestHeaders {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			missing := ""
+			os.Expand(rawClient.RequestHeaders[name], func(variable string) string {
+				if missing == "" && os.Getenv(variable) == "" {
+					missing = variable
+				}
+				return ""
+			})
+			if missing != "" {
+				return fmt.Errorf("client %q: request_headers %q references %s, which is unset or empty", cfg.Clients[i].ID, name, missing)
+			}
+		}
 	}
 	return nil
 }
@@ -501,6 +661,12 @@ func LoadConfig(path string) (*GatewayConfig, error) {
 		}
 	}
 
+	// Before the per-client checks, so an unset variable is reported as such
+	// rather than as an empty request_headers value.
+	if err := checkRequestHeaderEnv(data, &config); err != nil {
+		return nil, err
+	}
+
 	// Provider-level validation is handled by validateProviders above.
 	// Validate per-client required fields. Disabled clients are skipped so operators
 	// may keep partially-populated historical entries in YAML for rollback.
@@ -518,6 +684,9 @@ func LoadConfig(path string) (*GatewayConfig, error) {
 			return nil, fmt.Errorf("client.address is required for client %s", client.ID)
 		}
 		if err := validateClientMCP(client); err != nil {
+			return nil, err
+		}
+		if err := validateClientRequestHeaders(client); err != nil {
 			return nil, err
 		}
 	}

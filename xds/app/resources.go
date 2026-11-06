@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
@@ -147,6 +148,17 @@ func copyPathNormalization(dst, src *hcm.HttpConnectionManager) {
 	dst.PathWithEscapedSlashesAction = src.PathWithEscapedSlashesAction
 }
 
+// Identity headers the OAuth filter sets on authenticated requests. The first
+// three are the names createHTTPConnectionManager configures; the filter's
+// default auth-provider header is not overridden, so its default applies
+// (plugin/filter/parser.go).
+const (
+	userIDHeaderName       = "X-User-ID"
+	userEmailHeaderName    = "X-User-Email"
+	userUsernameHeaderName = "X-User"
+	authProviderHeaderName = "X-Auth-Provider"
+)
+
 // createHTTPConnectionManager creates the shared HTTP connection manager configuration
 func createHTTPConnectionManager(config *GatewayConfig) (*anypb.Any, error) {
 	// Create golang filter configuration
@@ -164,9 +176,9 @@ func createHTTPConnectionManager(config *GatewayConfig) (*anypb.Any, error) {
 		"session_secure":            config.OAuth.SessionSecure,
 		"session_http_only":         config.OAuth.SessionHTTPOnly,
 		"session_same_site":         config.OAuth.SessionSameSite,
-		"user_id_header_name":       "X-User-ID",
-		"user_email_header_name":    "X-User-Email",
-		"user_username_header_name": "X-User",
+		"user_id_header_name":       userIDHeaderName,
+		"user_email_header_name":    userEmailHeaderName,
+		"user_username_header_name": userUsernameHeaderName,
 	}
 
 	// Add scopes if provided (convert []string to []interface{} for structpb)
@@ -472,6 +484,36 @@ func createTLSFilterChain(config *GatewayConfig, managerAny *anypb.Any) (*listen
 	return filterChain, nil
 }
 
+// requestHeadersToAdd turns a client's request_headers into route-level
+// header options: names lowercased and sorted so the output is stable, each
+// header replacing an inbound one of the same name. Envoy parses the value as
+// a substitution format string, where only "%%" is a literal percent, so every
+// "%" is doubled to keep the configured value literal. Returns nil when the
+// client has no request_headers.
+func requestHeadersToAdd(headers map[string]string) []*core.HeaderValueOption {
+	if len(headers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return strings.ToLower(names[i]) < strings.ToLower(names[j])
+	})
+	options := make([]*core.HeaderValueOption, 0, len(names))
+	for _, name := range names {
+		options = append(options, &core.HeaderValueOption{
+			Header: &core.HeaderValue{
+				Key:   strings.ToLower(name),
+				Value: strings.ReplaceAll(headers[name], "%", "%%"),
+			},
+			AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+		})
+	}
+	return options
+}
+
 func MakeRoutes(config *GatewayConfig) ([]types.Resource, error) {
 	// Group routes by domain
 	domainRoutes := make(map[string][]*route.Route)
@@ -485,6 +527,7 @@ func MakeRoutes(config *GatewayConfig) ([]types.Resource, error) {
 		if err != nil {
 			timeout = 30 * time.Second
 		}
+		headersToAdd := requestHeadersToAdd(client.RequestHeaders)
 
 		// Helper function to create a route with specific host rewrite and optional prefix rewrite
 		createRoute := func(hostRewrite string, prefixRewrite string) *route.Route {
@@ -530,6 +573,9 @@ func MakeRoutes(config *GatewayConfig) ([]types.Resource, error) {
 				Action: &route.Route_Route{
 					Route: routeAction,
 				},
+				// The router filter applies these after the golang filter,
+				// so they also win over a header the filter set.
+				RequestHeadersToAdd: headersToAdd,
 			}
 		}
 

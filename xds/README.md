@@ -82,6 +82,8 @@ clients:
     add_token: true           # Default: false - Add Authorization header
     cluster_idle_timeout: "300s"     # Optional: Connection idle timeout
     route_timeout: "15s"      # Optional: Per-route timeout
+    request_headers:          # Optional: Headers added to every upstream request
+      X-Service-Token: "${BACKEND_SERVICE_TOKEN}"
 
     # SSO injection (optional)
     sso_injection: true
@@ -125,7 +127,11 @@ providers:
     client_secret: "${OIDC_CLIENT_SECRET}"
 ```
 
-Unset variables expand to an empty string.
+Unset variables expand to an empty string, except in `request_headers`: there a variable that is unset or empty is a config error (see [Upstream Request Headers](#upstream-request-headers)).
+
+Both `${VAR}` and `$VAR` are expanded. A `$` followed by a letter, digit, `_`, `{` or one of `$*#@!?-` starts a variable and cannot be escaped: `$foo`, `$1` and `$$` are all treated as variables, and in `request_headers` they fail the load unless the variable is set. A `$` at the end of a value or before any other character stays literal, so `10$` and `a$ b` stay as written. A malformed `${}` is removed, and a `${` without a closing `}` swallows the text up to the next `}` in the file; neither is reported as an error.
+
+When an enabled client has `request_headers`, the server also parses the file before expansion to find the variable names. An unquoted `${VAR}` inside a flow collection (`[ ]` or `{ }`) does not parse there, so quote it.
 
 #### OAuth Session Configuration
 
@@ -162,6 +168,7 @@ Each client in the `clients` array represents a backend service cluster.
 | `provider` | No | `default_provider` | Named provider to use for this client |
 | `allowed_users` | No | `[]` | Usernames permitted to access this client (matched against `preferred_username` claim, case-insensitive). Use `["*"]` to allow any authenticated user. If empty, the user must match the resolved provider's `allowed_users` to be permitted, otherwise access is denied. |
 | `add_token` | No | `false` | Add `Authorization: Bearer <token>` header to upstream |
+| `request_headers` | No | - | Map of header name to value, added to every request forwarded to this client's upstream and replacing an inbound header of the same name. Values may reference `${VAR}`; an unset or empty variable fails the config load. See [Upstream Request Headers](#upstream-request-headers) |
 | `mcp` | No | - | `{path, resource, scopes}`: guard `path` as an OAuth protected resource for MCP clients (bearer-only, `aud` must contain `resource`, RFC 9728 metadata served without auth). Requires `prefix: /`, no `exclude`, the host of `resource` among the `domain` entries, a canonical `resource` path (no percent-encoding, `//`, `;`, `\` or dot-segments), and `path` equal to that path. Optional `scopes` (RFC 6749 scope tokens, no duplicates) are published as `scopes_supported` and in the `401` `scope` parameter, not enforced; on Keycloak each must be assigned to the MCP client. See [MCP resource server](../README.md#mcp-resource-server) |
 | `cluster_idle_timeout` | No | - | Connection idle timeout (e.g., `300s`) |
 | `route_timeout` | No | - | Request timeout for this route (e.g., `15s`) |
@@ -226,6 +233,57 @@ clients:
 `enabled` and `exclude` are independent: `exclude: true` bypasses
 authentication while still routing the client; `enabled: false` removes the
 client from the gateway entirely.
+
+### Upstream Request Headers
+
+`request_headers` sets headers on every request Envoy forwards to a client's
+upstream. Use it when the upstream expects a static credential of its own:
+
+```yaml
+clients:
+  - id: go-ask
+    address: 10.0.0.2
+    port: 8080
+    domain: "ask.example.com"
+    request_headers:
+      Authorization: "Bearer ${GO_ASK_TOKEN}"
+```
+
+- Each header replaces an inbound header of the same name. Envoy's router sets
+  it after the OAuth filter has run, so it also replaces a header the filter set.
+- Values are literal. Envoy reads a header value as a format string, so the xDS
+  server writes every `%` as `%%` and the upstream receives the value unchanged.
+  Envoy format specifiers such as `%REQ(...)%` are not available.
+- The headers go on every route of the client: each `domain`, the catch-all
+  route of a client without `domain`, WebSocket upgrades, the `mcp` path,
+  `exclude_paths` and clients with `exclude: true`. Anonymous requests to an
+  `exclude: true` client or an `exclude_paths` path reach the upstream carrying
+  the configured secret.
+- A configured `Authorization` replaces the token the filter would forward: the
+  access token it injects for API-key requests, and the caller's own Bearer
+  token on bearer-token requests and `mcp` paths. The upstream still gets the
+  user's identity in `X-User-ID`, `X-User-Email` and `X-User`. `Authorization`
+  together with `add_token: true` is a config error, since both set
+  `Authorization`.
+- A variable referenced in a value that is unset or empty fails the load, so
+  the upstream never receives `Bearer ` with nothing after it:
+  `client "go-ask": request_headers "Authorization" references GO_ASK_TOKEN, which is unset or empty`.
+  On a hot reload the xDS server logs the error and keeps serving the previous
+  config; at startup it exits. Disabled clients are not checked.
+- Rejected names: pseudo-headers (`:path`, `:authority`, ...), `host` (use
+  `host_rewrite`), anything that is not an RFC 7230 token, two names that differ
+  only in case, the identity headers the filter sets (`X-User-ID`,
+  `X-User-Email`, `X-User`, `X-User-Username`, `X-Auth-Provider`) and framing or
+  hop-by-hop headers (`Content-Length`, `Transfer-Encoding`, `Connection`,
+  `Upgrade`, `TE`, `Keep-Alive`, `Proxy-Connection`). Names are matched
+  case-insensitively. Values must be non-empty and contain no control
+  characters other than tab.
+- Envoy's `config_dump` shows the expanded value. The admin API that serves it
+  listens on `127.0.0.1:9902` only.
+- Variables are substituted into the YAML text before it is parsed, as
+  everywhere else in the file. A secret containing `"` or `\` inside a
+  double-quoted scalar changes meaning or breaks parsing. A single-quoted
+  scalar (`'Bearer ${GO_ASK_TOKEN}'`) takes both literally but breaks on `'`.
 
 ### Path Rewriting
 

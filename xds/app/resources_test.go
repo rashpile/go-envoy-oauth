@@ -7,11 +7,13 @@ import (
 	xdstype "github.com/cncf/xds/go/xds/type/v3"
 	golang "github.com/envoyproxy/go-control-plane/contrib/envoy/extensions/filters/http/golang/v3alpha"
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -60,8 +62,8 @@ func TestMakeRoutesWithDomains(t *testing.T) {
 		t.Fatalf("expected 3 virtual hosts, got %d", len(routeConfig.VirtualHosts))
 	}
 
-	// Check first virtual host (keycloak)
-	vh1 := routeConfig.VirtualHosts[0]
+	// Find virtual hosts by domain: domainRoutes is a map, so their order is random.
+	vh1 := virtualHostByDomain(t, routeConfig, "idp.example.com")
 	if vh1.Name != "idp_example_com_host" {
 		t.Errorf("expected virtual host name 'idp_example_com_host', got %s", vh1.Name)
 	}
@@ -79,8 +81,7 @@ func TestMakeRoutesWithDomains(t *testing.T) {
 		t.Errorf("expected host rewrite 'idp.example.com', got %s", vh1.Routes[0].GetRoute().GetHostRewriteLiteral())
 	}
 
-	// Check second virtual host (app)
-	vh2 := routeConfig.VirtualHosts[1]
+	vh2 := virtualHostByDomain(t, routeConfig, "app.example.com")
 	if vh2.Name != "app_example_com_host" {
 		t.Errorf("expected virtual host name 'app_example_com_host', got %s", vh2.Name)
 	}
@@ -92,8 +93,8 @@ func TestMakeRoutesWithDomains(t *testing.T) {
 		t.Errorf("expected host rewrite 'app.example.com', got %s", vh2.Routes[0].GetRoute().GetHostRewriteLiteral())
 	}
 
-	// Check third virtual host (wildcard - combined default_host)
-	vh3 := routeConfig.VirtualHosts[2]
+	// Wildcard virtual host (combined default_host)
+	vh3 := virtualHostByDomain(t, routeConfig, "*")
 	if vh3.Name != "default_host" {
 		t.Errorf("expected virtual host name 'default_host', got %s", vh3.Name)
 	}
@@ -775,5 +776,252 @@ func TestClientMCPSerialization(t *testing.T) {
 	}
 	if _, ok := clusters["off"]; ok {
 		t.Error("disabled client must not be emitted")
+	}
+}
+
+// virtualHostByDomain returns the one virtual host serving domain. Virtual
+// hosts for named domains come from a map, so tests must not rely on their order.
+func virtualHostByDomain(t *testing.T, rc *route.RouteConfiguration, domain string) *route.VirtualHost {
+	t.Helper()
+	var found *route.VirtualHost
+	for _, vh := range rc.VirtualHosts {
+		for _, d := range vh.Domains {
+			if d != domain {
+				continue
+			}
+			if found != nil {
+				t.Fatalf("domain %q served by more than one virtual host (%s, %s)", domain, found.Name, vh.Name)
+			}
+			found = vh
+		}
+	}
+	if found == nil {
+		t.Fatalf("no virtual host for domain %q", domain)
+	}
+	return found
+}
+
+// routeForCluster returns the one route in vh that targets cluster.
+func routeForCluster(t *testing.T, vh *route.VirtualHost, cluster string) *route.Route {
+	t.Helper()
+	var found *route.Route
+	for _, r := range vh.Routes {
+		if r.GetRoute().GetCluster() != cluster {
+			continue
+		}
+		if found != nil {
+			t.Fatalf("virtual host %s has more than one route to cluster %q", vh.Name, cluster)
+		}
+		found = r
+	}
+	if found == nil {
+		t.Fatalf("virtual host %s has no route to cluster %q", vh.Name, cluster)
+	}
+	return found
+}
+
+// makeRouteConfig runs MakeRoutes and returns the single RouteConfiguration.
+func makeRouteConfig(t *testing.T, cfg *GatewayConfig) *route.RouteConfiguration {
+	t.Helper()
+	resources, err := MakeRoutes(cfg)
+	if err != nil {
+		t.Fatalf("MakeRoutes failed: %v", err)
+	}
+	if len(resources) != 1 {
+		t.Fatalf("expected 1 route configuration, got %d", len(resources))
+	}
+	rc, ok := resources[0].(*route.RouteConfiguration)
+	if !ok {
+		t.Fatalf("resource is %T, want *route.RouteConfiguration", resources[0])
+	}
+	return rc
+}
+
+type wantHeader struct{ key, value string }
+
+// assertRequestHeaders fails unless r adds exactly want, in order, each with
+// OVERWRITE_IF_EXISTS_OR_ADD.
+func assertRequestHeaders(t *testing.T, r *route.Route, want []wantHeader) {
+	t.Helper()
+	got := r.GetRequestHeadersToAdd()
+	if len(got) != len(want) {
+		t.Fatalf("route to %s: got %d request_headers_to_add, want %d (%v)", r.GetRoute().GetCluster(), len(got), len(want), got)
+	}
+	for i, w := range want {
+		h := got[i]
+		if h.GetHeader().GetKey() != w.key || h.GetHeader().GetValue() != w.value {
+			t.Errorf("route to %s: request_headers_to_add[%d] = %q: %q, want %q: %q",
+				r.GetRoute().GetCluster(), i, h.GetHeader().GetKey(), h.GetHeader().GetValue(), w.key, w.value)
+		}
+		if h.GetAppendAction() != core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
+			t.Errorf("route to %s: request_headers_to_add[%d] append_action = %v, want OVERWRITE_IF_EXISTS_OR_ADD",
+				r.GetRoute().GetCluster(), i, h.GetAppendAction())
+		}
+	}
+}
+
+// TestMakeRoutesRequestHeaders verifies a client's request_headers become
+// route-level request_headers_to_add: lowercased, sorted, overwriting, and
+// with "%" escaped so Envoy reads the value literally.
+func TestMakeRoutesRequestHeaders(t *testing.T) {
+	rc := makeRouteConfig(t, &GatewayConfig{
+		Clients: []ClientConfig{
+			{
+				ID:      "go-ask",
+				Domain:  "ask.example.com",
+				Address: "10.0.0.2",
+				Port:    8080,
+				Prefix:  "/",
+				RequestHeaders: map[string]string{
+					"X-Upstream-Key": "plain",
+					"Authorization":  "Bearer abc",
+					"X-Percent":      "a%b",
+					"X-Format":       "%REQ(x)%",
+				},
+			},
+		},
+	})
+
+	r := routeForCluster(t, virtualHostByDomain(t, rc, "ask.example.com"), "go-ask")
+	assertRequestHeaders(t, r, []wantHeader{
+		{"authorization", "Bearer abc"},
+		{"x-format", "%%REQ(x)%%"},
+		{"x-percent", "a%%b"},
+		{"x-upstream-key", "plain"},
+	})
+
+	// Structural check only: HeaderValue is not strict, so this does not
+	// apply Envoy's header name rules or parse the value as a format string.
+	if err := rc.Validate(); err != nil {
+		t.Errorf("RouteConfiguration.Validate: %v", err)
+	}
+}
+
+// TestMakeRoutesRequestHeadersOnEveryRoute verifies the headers reach every
+// route a client gets: each of its domains, the wildcard host, and excluded
+// clients alike.
+func TestMakeRoutesRequestHeadersOnEveryRoute(t *testing.T) {
+	headers := map[string]string{"X-Token": "secret"}
+	want := []wantHeader{{"x-token", "secret"}}
+	rc := makeRouteConfig(t, &GatewayConfig{
+		Clients: []ClientConfig{
+			{
+				ID:             "multi",
+				Domain:         "a.example.com, b.example.com,c.example.com",
+				Address:        "multi-backend",
+				Port:           8080,
+				Prefix:         "/",
+				RequestHeaders: headers,
+			},
+			{
+				ID:             "nodomain",
+				Address:        "nodomain-backend",
+				Port:           8080,
+				Prefix:         "/api",
+				RequestHeaders: headers,
+			},
+			{
+				ID:             "public",
+				Domain:         "public.example.com",
+				Address:        "public-backend",
+				Port:           8080,
+				Prefix:         "/",
+				Exclude:        true,
+				RequestHeaders: headers,
+			},
+		},
+	})
+
+	for _, domain := range []string{"a.example.com", "b.example.com", "c.example.com"} {
+		assertRequestHeaders(t, routeForCluster(t, virtualHostByDomain(t, rc, domain), "multi"), want)
+	}
+	assertRequestHeaders(t, routeForCluster(t, virtualHostByDomain(t, rc, "*"), "nodomain"), want)
+	assertRequestHeaders(t, routeForCluster(t, virtualHostByDomain(t, rc, "public.example.com"), "public"), want)
+}
+
+// TestMakeRoutesRequestHeadersScopedToClient verifies the headers stay on
+// the client that sets them, a disabled client produces no route, and the
+// headers never reach the golang filter's per-cluster config.
+func TestMakeRoutesRequestHeadersScopedToClient(t *testing.T) {
+	cfg := &GatewayConfig{
+		Plugin:          PluginConfig{LibraryPath: "/app/filter.so"},
+		DefaultProvider: "kc",
+		Providers: map[string]ProviderConfig{
+			"kc": {IssuerURL: "https://issuer.example.com", ClientID: "cid", ClientSecret: "secret"},
+		},
+		Listener: ListenerConfig{Address: "0.0.0.0", Port: 8080},
+		Clients: []ClientConfig{
+			{
+				ID:             "with-headers",
+				Domain:         "shared.example.com",
+				Address:        "a",
+				Port:           8080,
+				Prefix:         "/api",
+				RequestHeaders: map[string]string{"Authorization": "Bearer upstream-only-token"},
+			},
+			{
+				ID:      "without-headers",
+				Domain:  "shared.example.com",
+				Address: "b",
+				Port:    8080,
+				Prefix:  "/",
+			},
+			{
+				ID:             "disabled",
+				Domain:         "disabled.example.com",
+				Address:        "c",
+				Port:           8080,
+				Prefix:         "/",
+				Enabled:        boolPtr(false),
+				RequestHeaders: map[string]string{"X-Disabled": "never-emitted"},
+			},
+		},
+	}
+
+	rc := makeRouteConfig(t, cfg)
+	vh := virtualHostByDomain(t, rc, "shared.example.com")
+	assertRequestHeaders(t, routeForCluster(t, vh, "with-headers"), []wantHeader{{"authorization", "Bearer upstream-only-token"}})
+	if got := routeForCluster(t, vh, "without-headers").RequestHeadersToAdd; got != nil {
+		t.Errorf("route to without-headers: RequestHeadersToAdd = %v, want nil", got)
+	}
+
+	for _, v := range rc.VirtualHosts {
+		for _, r := range v.Routes {
+			if r.GetRoute().GetCluster() == "disabled" {
+				t.Errorf("disabled client must produce no route (found in %s)", v.Name)
+			}
+		}
+	}
+
+	listeners, err := MakeListener(cfg)
+	if err != nil {
+		t.Fatalf("MakeListener failed: %v", err)
+	}
+	if len(listeners) == 0 {
+		t.Fatal("expected at least one listener")
+	}
+	lst, ok := listeners[0].(*listener.Listener)
+	if !ok {
+		t.Fatalf("listeners[0] is %T, want *listener.Listener", listeners[0])
+	}
+	if len(lst.FilterChains) == 0 || len(lst.FilterChains[0].Filters) == 0 {
+		t.Fatal("listener has no HTTP connection manager filter")
+	}
+	plugin := extractPluginTypedStruct(t, lst.FilterChains[0].Filters[0].GetTypedConfig())
+	clusters := plugin.Fields["clusters"].GetStructValue()
+	if clusters == nil {
+		t.Fatal("plugin config missing 'clusters' struct")
+	}
+	if _, ok := clusters.Fields["with-headers"].GetStructValue().Fields["request_headers"]; ok {
+		t.Error("clusters.with-headers must not carry request_headers")
+	}
+	pluginJSON, err := protojson.Marshal(plugin)
+	if err != nil {
+		t.Fatalf("marshal plugin config: %v", err)
+	}
+	for _, leak := range []string{"request_headers", "upstream-only-token", "never-emitted"} {
+		if strings.Contains(string(pluginJSON), leak) {
+			t.Errorf("plugin config must not contain %q: %s", leak, pluginJSON)
+		}
 	}
 }

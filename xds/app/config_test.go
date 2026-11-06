@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1968,4 +1969,392 @@ clients:
 			}
 		})
 	}
+}
+
+// TestClientConfigRequestHeadersYAML verifies request_headers unmarshals into
+// ClientConfig and is absent when not configured (issue #33).
+func TestClientConfigRequestHeadersYAML(t *testing.T) {
+	t.Run("map is unmarshalled", func(t *testing.T) {
+		var c ClientConfig
+		content := `id: go-ask
+address: 10.0.0.2
+request_headers:
+  Authorization: "Bearer abc"
+  X-Tenant: acme
+`
+		if err := yaml.Unmarshal([]byte(content), &c); err != nil {
+			t.Fatalf("yaml.Unmarshal: %v", err)
+		}
+		want := map[string]string{"Authorization": "Bearer abc", "X-Tenant": "acme"}
+		if !reflect.DeepEqual(c.RequestHeaders, want) {
+			t.Errorf("RequestHeaders = %v, want %v", c.RequestHeaders, want)
+		}
+	})
+
+	t.Run("absent gives nil and is omitted on marshal", func(t *testing.T) {
+		var c ClientConfig
+		if err := yaml.Unmarshal([]byte("id: go-ask\naddress: 10.0.0.2\n"), &c); err != nil {
+			t.Fatalf("yaml.Unmarshal: %v", err)
+		}
+		if c.RequestHeaders != nil {
+			t.Errorf("RequestHeaders = %v, want nil", c.RequestHeaders)
+		}
+		out, err := yaml.Marshal(c)
+		if err != nil {
+			t.Fatalf("yaml.Marshal: %v", err)
+		}
+		if strings.Contains(string(out), "request_headers") {
+			t.Errorf("marshalled config contains request_headers:\n%s", out)
+		}
+	})
+}
+
+// loadClientsConfig writes a config with one provider and the given clients
+// list (YAML list items indented under "clients:") and loads it.
+func loadClientsConfig(t *testing.T, clients string) (*GatewayConfig, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := `
+plugin:
+  library_path: /app/filter.so
+providers:
+  keycloak:
+    issuer_url: https://sso.example/realms/pl
+    client_id: gateway
+    client_secret: secret
+default_provider: keycloak
+clients:
+` + clients
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return LoadConfig(path)
+}
+
+// unsetEnv unsets name for the duration of the test.
+func unsetEnv(t *testing.T, name string) {
+	t.Helper()
+	t.Setenv(name, "") // restores the original value on cleanup
+	if err := os.Unsetenv(name); err != nil {
+		t.Fatalf("unset %s: %v", name, err)
+	}
+}
+
+// TestLoadConfigRequestHeaders verifies name and value validation of the
+// client request_headers map (issue #33).
+func TestLoadConfigRequestHeaders(t *testing.T) {
+	load := loadClientsConfig
+
+	t.Run("valid headers load with their values", func(t *testing.T) {
+		cfg, err := load(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    port: 8080
+    request_headers:
+      Authorization: "Bearer tok-abc"
+      X-Tenant: acme
+      x-api_key.v1: "a%b with spaces"
+      X-Tabbed: "a\tb"
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		want := map[string]string{
+			"Authorization": "Bearer tok-abc",
+			"X-Tenant":      "acme",
+			"x-api_key.v1":  "a%b with spaces",
+			"X-Tabbed":      "a\tb",
+		}
+		if got := cfg.Clients[0].RequestHeaders; !reflect.DeepEqual(got, want) {
+			t.Errorf("RequestHeaders = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("authorization without add_token loads", func(t *testing.T) {
+		if _, err := load(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    add_token: false
+    request_headers: {Authorization: "Bearer tok-abc"}
+`); err != nil {
+			t.Errorf("LoadConfig: %v", err)
+		}
+	})
+
+	t.Run("add_token with other headers loads", func(t *testing.T) {
+		if _, err := load(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    add_token: true
+    request_headers: {X-Tenant: acme}
+`); err != nil {
+			t.Errorf("LoadConfig: %v", err)
+		}
+	})
+
+	t.Run("disabled client with invalid header loads", func(t *testing.T) {
+		if _, err := load(t, `
+  - id: go-ask
+    enabled: false
+    address: 10.0.0.2
+    add_token: true
+    request_headers: {":path": /x, Host: other, Authorization: "", X-User-ID: alice}
+`); err != nil {
+			t.Errorf("LoadConfig: %v, want disabled client skipped", err)
+		}
+	})
+
+	invalid := []struct {
+		name     string
+		header   string // header name the error must name
+		addToken bool
+		headers  string // YAML flow mapping; every row carries a tok- value
+	}{
+		{"name with space", "X Bad", false, `{"X Bad": tok-a}`},
+		{"name with separator", "X(Bad)", false, `{"X(Bad)": tok-a}`},
+		{"name with colon", "X:Bad", false, `{"X:Bad": tok-a}`},
+		{"non-ascii name", "X-Café", false, `{"X-Café": tok-a}`},
+		{"empty name", "", false, `{"": tok-a}`},
+		{"pseudo-header", ":path", false, `{":path": tok-a}`},
+		{"host", "Host", false, `{Host: tok-a}`},
+		{"host lowercase", "host", false, `{host: tok-a}`},
+		{"duplicate in different case", "authorization", false, `{Authorization: tok-a, authorization: tok-b}`},
+		{"x-user-id", "X-User-ID", false, `{X-User-ID: tok-a}`},
+		{"x-user-email", "x-user-email", false, `{x-user-email: tok-a}`},
+		{"x-user", "X-USER", false, `{X-USER: tok-a}`},
+		{"x-user-username", "x-User-Username", false, `{x-User-Username: tok-a}`},
+		{"x-auth-provider", "X-Auth-Provider", false, `{X-Auth-Provider: tok-a}`},
+		{"content-length", "Content-Length", false, `{Content-Length: tok-10}`},
+		{"transfer-encoding", "Transfer-Encoding", false, `{Transfer-Encoding: tok-chunked}`},
+		{"connection", "Connection", false, `{Connection: tok-close}`},
+		{"upgrade", "upgrade", false, `{upgrade: tok-websocket}`},
+		{"te", "TE", false, `{TE: tok-trailers}`},
+		{"keep-alive", "Keep-Alive", false, `{Keep-Alive: "tok-timeout=5"}`},
+		{"proxy-connection", "Proxy-Connection", false, `{Proxy-Connection: tok-close}`},
+		{"authorization with add_token", "Authorization", true, `{Authorization: "Bearer tok-a"}`},
+		{"empty value", "X-Tenant", false, `{X-Other: tok-a, X-Tenant: ""}`},
+		{"value with CRLF", "X-Tenant", false, `{X-Tenant: "tok-a\r\nX-Evil: 1"}`},
+		{"value with NUL", "X-Tenant", false, `{X-Tenant: "tok-a\0b"}`},
+		{"value with DEL", "X-Tenant", false, `{X-Tenant: "tok-a\x7fb"}`},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if !strings.Contains(tt.headers, "tok-") {
+				t.Fatalf("headers %s carry no tok- value, so the value leak check cannot fail", tt.headers)
+			}
+			client := "\n  - id: go-ask\n    address: 10.0.0.2\n"
+			if tt.addToken {
+				client += "    add_token: true\n"
+			}
+			client += "    request_headers: " + tt.headers + "\n"
+			_, err := load(t, client)
+			if err == nil {
+				t.Fatal("LoadConfig: expected an error")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, `"go-ask"`) {
+				t.Errorf("error %q does not name the client", msg)
+			}
+			if !strings.Contains(msg, strconv.Quote(tt.header)) {
+				t.Errorf("error %q does not name header %q", msg, tt.header)
+			}
+			if strings.Contains(msg, "tok-") {
+				t.Errorf("error %q prints the header value", msg)
+			}
+		})
+	}
+}
+
+// TestLoadConfigRequestHeadersEnv verifies that variables referenced in
+// request_headers values are expanded, and that one which is unset or empty
+// fails the load instead of sending a truncated value upstream (issue #33).
+func TestLoadConfigRequestHeadersEnv(t *testing.T) {
+	assertUnsetVarError := func(t *testing.T, err error, client, header, variable string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("LoadConfig: expected an error")
+		}
+		want := "client " + strconv.Quote(client) + ": request_headers " + strconv.Quote(header) +
+			" references " + variable + ", which is unset or empty"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	}
+
+	t.Run("braced variable is expanded", func(t *testing.T) {
+		t.Setenv("XDS_TEST_TOKEN", "tok-abc")
+		cfg, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := cfg.Clients[0].RequestHeaders["Authorization"]; got != "Bearer tok-abc" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer tok-abc")
+		}
+	})
+
+	t.Run("unbraced variable is expanded", func(t *testing.T) {
+		t.Setenv("XDS_TEST_TENANT", "acme")
+		cfg, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers:
+      X-Tenant: $XDS_TEST_TENANT
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := cfg.Clients[0].RequestHeaders["X-Tenant"]; got != "acme" {
+			t.Errorf("X-Tenant = %q, want %q", got, "acme")
+		}
+	})
+
+	t.Run("unset braced variable fails", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_TOKEN")
+		_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+`)
+		assertUnsetVarError(t, err, "go-ask", "Authorization", "XDS_TEST_TOKEN")
+	})
+
+	t.Run("empty variable fails", func(t *testing.T) {
+		t.Setenv("XDS_TEST_TOKEN", "")
+		_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+`)
+		assertUnsetVarError(t, err, "go-ask", "Authorization", "XDS_TEST_TOKEN")
+	})
+
+	t.Run("unset unbraced variable fails", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_TENANT")
+		_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers:
+      X-Tenant: $XDS_TEST_TENANT
+`)
+		assertUnsetVarError(t, err, "go-ask", "X-Tenant", "XDS_TEST_TENANT")
+	})
+
+	t.Run("one unset variable among set ones fails", func(t *testing.T) {
+		t.Setenv("XDS_TEST_USER", "svc")
+		unsetEnv(t, "XDS_TEST_PASS")
+		_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers:
+      X-Credentials: "${XDS_TEST_USER}:${XDS_TEST_PASS}"
+`)
+		assertUnsetVarError(t, err, "go-ask", "X-Credentials", "XDS_TEST_PASS")
+	})
+
+	t.Run("two unset variables give a deterministic error", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_A")
+		unsetEnv(t, "XDS_TEST_B")
+		for i := 0; i < 20; i++ {
+			_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers:
+      X-Zeta: ${XDS_TEST_B}
+      X-Alpha: ${XDS_TEST_A}
+      X-Mid: ${XDS_TEST_B}
+`)
+			assertUnsetVarError(t, err, "go-ask", "X-Alpha", "XDS_TEST_A")
+		}
+	})
+
+	t.Run("error names the client at the matching index", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_TOKEN")
+		_, err := loadClientsConfig(t, `
+  - id: plain
+    address: 10.0.0.1
+  - id: off
+    enabled: false
+    address: 10.0.0.3
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+`)
+		assertUnsetVarError(t, err, "go-ask", "Authorization", "XDS_TEST_TOKEN")
+	})
+
+	t.Run("unquoted variable in a flow mapping is a parse error", func(t *testing.T) {
+		t.Setenv("XDS_TEST_TOKEN", "tok-abc")
+		_, err := loadClientsConfig(t, `
+  - id: go-ask
+    address: 10.0.0.2
+    request_headers: {Authorization: Bearer ${XDS_TEST_TOKEN}}
+`)
+		if err == nil || !strings.Contains(err.Error(), "before variable expansion") {
+			t.Errorf("LoadConfig error = %v, want a parse error before variable expansion", err)
+		}
+	})
+
+	t.Run("disabled client with unset variable loads", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_TOKEN")
+		if _, err := loadClientsConfig(t, `
+  - id: go-ask
+    enabled: false
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+  - id: other
+    address: 10.0.0.3
+    request_headers: {X-Tenant: acme}
+`); err != nil {
+			t.Errorf("LoadConfig: %v, want disabled client skipped", err)
+		}
+	})
+
+	t.Run("client disabled through a variable loads", func(t *testing.T) {
+		t.Setenv("XDS_TEST_ENABLED", "false")
+		unsetEnv(t, "XDS_TEST_TOKEN")
+		if _, err := loadClientsConfig(t, `
+  - id: go-ask
+    enabled: ${XDS_TEST_ENABLED}
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer ${XDS_TEST_TOKEN}"}
+`); err != nil {
+			t.Errorf("LoadConfig: %v, want client disabled by the expanded value skipped", err)
+		}
+	})
+
+	t.Run("config without request_headers ignores unset variables", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_NOTE")
+		cfg, err := loadClientsConfig(t, `
+  - id: go-ask
+    description: "owner ${XDS_TEST_NOTE}"
+    address: 10.0.0.2
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := cfg.Clients[0].Description; got != "owner " {
+			t.Errorf("Description = %q, want %q", got, "owner ")
+		}
+	})
+
+	t.Run("literal request_headers ignore unset variables elsewhere", func(t *testing.T) {
+		unsetEnv(t, "XDS_TEST_NOTE")
+		cfg, err := loadClientsConfig(t, `
+  - id: go-ask
+    description: "owner ${XDS_TEST_NOTE}"
+    address: 10.0.0.2
+    request_headers: {Authorization: "Bearer tok-abc"}
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := cfg.Clients[0].RequestHeaders["Authorization"]; got != "Bearer tok-abc" {
+			t.Errorf("Authorization = %q, want %q", got, "Bearer tok-abc")
+		}
+	})
 }
