@@ -779,6 +779,45 @@ func TestClientMCPSerialization(t *testing.T) {
 	}
 }
 
+// TestClientUpstreamOAuthPathsSerialization verifies upstream_oauth_paths is
+// rendered into the filter's cluster config as a list, and omitted when unset.
+func TestClientUpstreamOAuthPathsSerialization(t *testing.T) {
+	cfg := &GatewayConfig{
+		Plugin:          PluginConfig{LibraryPath: "/app/filter.so"},
+		DefaultProvider: "kc",
+		Providers: map[string]ProviderConfig{
+			"kc": {IssuerURL: "https://issuer.example.com", ClientID: "cid", ClientSecret: "secret"},
+		},
+		Listener: ListenerConfig{Address: "0.0.0.0", Port: 8080},
+		Clients: []ClientConfig{
+			{ID: "trimnews", Address: "a", Port: 1, Prefix: "/",
+				UpstreamOAuthPaths: []string{"/oauth/authorize", "/oauth/token", "/oauth/revoke"},
+				ExcludePaths:       []string{"/oauth/token", "/oauth/revoke"}},
+			{ID: "plain", Address: "b", Port: 1, Prefix: "/"},
+		},
+	}
+	managerAny, err := createHTTPConnectionManager(cfg)
+	if err != nil {
+		t.Fatalf("createHTTPConnectionManager: %v", err)
+	}
+	clusters := extractPluginTypedStruct(t, managerAny).Fields["clusters"].GetStructValue().Fields
+
+	list := clusters["trimnews"].GetStructValue().Fields["upstream_oauth_paths"].GetListValue()
+	if list == nil {
+		t.Fatal("clusters.trimnews missing upstream_oauth_paths")
+	}
+	var paths []string
+	for _, v := range list.GetValues() {
+		paths = append(paths, v.GetStringValue())
+	}
+	if strings.Join(paths, " ") != "/oauth/authorize /oauth/token /oauth/revoke" {
+		t.Errorf("upstream_oauth_paths = %v", paths)
+	}
+	if _, ok := clusters["plain"].GetStructValue().Fields["upstream_oauth_paths"]; ok {
+		t.Error("clusters.plain must not carry upstream_oauth_paths")
+	}
+}
+
 // virtualHostByDomain returns the one virtual host serving domain. Virtual
 // hosts for named domains come from a map, so tests must not rely on their order.
 func virtualHostByDomain(t *testing.T, rc *route.RouteConfiguration, domain string) *route.VirtualHost {

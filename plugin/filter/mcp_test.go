@@ -797,6 +797,13 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 	}{
 		{name: "mcp path", path: "/mcp"},
 		{name: "plain bearer path", path: "/lessons", configure: noMCP},
+		{name: "listed upstream oauth path", path: "/oauth/authorize",
+			configure: func(f *Filter) {
+				noMCP(f)
+				cc := f.config.Clusters["pack"]
+				cc.UpstreamOAuthPaths = []string{"/oauth/authorize"}
+				f.config.Clusters["pack"] = cc
+			}},
 		{name: "websocket upgrade with bearer", path: "/ws", configure: noMCP,
 			headers: map[string]string{"connection": "Upgrade", "upgrade": "websocket"}},
 		{name: "offline bearer api key exchange", path: "/lessons",

@@ -952,3 +952,116 @@ func TestParseClusterMCPScopes(t *testing.T) {
 		})
 	}
 }
+
+// upstreamOAuthClusterConfig returns a legacy config with one cluster "trimnews"
+// carrying the given upstream_oauth_paths value (omitted when nil).
+func upstreamOAuthClusterConfig(paths interface{}) map[string]interface{} {
+	cluster := map[string]interface{}{"exclude_paths": []interface{}{"/oauth/token"}}
+	if paths != nil {
+		cluster["upstream_oauth_paths"] = paths
+	}
+	cfg := baseConfig()
+	cfg["clusters"] = map[string]interface{}{"trimnews": cluster}
+	return cfg
+}
+
+// TestParseClusterUpstreamOAuthPaths verifies parsing and validation of the
+// cluster upstream_oauth_paths list: exact /oauth/ paths owned by the upstream.
+func TestParseClusterUpstreamOAuthPaths(t *testing.T) {
+	p := &Parser{}
+
+	t.Run("valid list kept in config order", func(t *testing.T) {
+		conf, err := p.parseRawConfig(buildAny(t, upstreamOAuthClusterConfig(
+			[]interface{}{"/oauth/authorize", "/oauth/token", "/oauth/revoke"})))
+		if err != nil {
+			t.Fatalf("parseRawConfig: %v", err)
+		}
+		got := conf.Clusters["trimnews"].UpstreamOAuthPaths
+		if !slices.Equal(got, []string{"/oauth/authorize", "/oauth/token", "/oauth/revoke"}) {
+			t.Errorf("UpstreamOAuthPaths = %v", got)
+		}
+	})
+
+	t.Run("absent is nil", func(t *testing.T) {
+		conf, err := p.parseRawConfig(buildAny(t, upstreamOAuthClusterConfig(nil)))
+		if err != nil {
+			t.Fatalf("parseRawConfig: %v", err)
+		}
+		if got := conf.Clusters["trimnews"].UpstreamOAuthPaths; got != nil {
+			t.Errorf("UpstreamOAuthPaths = %v, want nil", got)
+		}
+	})
+
+	invalid := map[string]interface{}{
+		"not a list":           "/oauth/authorize",
+		"non-string entry":     []interface{}{"/oauth/authorize", 7.0},
+		"outside /oauth/":      []interface{}{"/api/token"},
+		"no leading slash":     []interface{}{"oauth/token"},
+		"bare /oauth/":         []interface{}{"/oauth/"},
+		"query":                []interface{}{"/oauth/authorize?x=1"},
+		"fragment":             []interface{}{"/oauth/authorize#x"},
+		"percent-encoded":      []interface{}{"/oauth/%6cogin"},
+		"encoded slash":        []interface{}{"/oauth/a%2fb"},
+		"dot-segment":          []interface{}{"/oauth/a/../b"},
+		"semicolon":            []interface{}{"/oauth/a;b"},
+		"double slash":         []interface{}{"/oauth//authorize"},
+		"backslash":            []interface{}{`/oauth/a\b`},
+		"reserved login":       []interface{}{"/oauth/login"},
+		"reserved callback":    []interface{}{"/oauth/callback"},
+		"reserved llms.txt":    []interface{}{"/oauth/llms.txt"},
+		"reserved assets":      []interface{}{"/oauth/assets/x"},
+		"duplicate":            []interface{}{"/oauth/token", "/oauth/revoke", "/oauth/token"},
+		"reserved after valid": []interface{}{"/oauth/token", "/oauth/logout"},
+	}
+	for name, paths := range invalid {
+		t.Run(name, func(t *testing.T) {
+			cfg := upstreamOAuthClusterConfig(paths)
+			// llms.txt is reserved even when the gateway does not serve it.
+			cfg["enable_llms_txt"] = false
+			_, err := p.parseRawConfig(buildAny(t, cfg))
+			if err == nil {
+				t.Fatalf("upstream_oauth_paths %#v: expected an error", paths)
+			}
+			if !strings.Contains(err.Error(), `cluster "trimnews"`) || !strings.Contains(err.Error(), "upstream_oauth_paths") {
+				t.Errorf("error %q should name the cluster and the option", err)
+			}
+		})
+	}
+}
+
+// TestMergeClusterUpstreamOAuthPaths verifies that all three Merge copy sites
+// carry upstream_oauth_paths and that a child adds to the parent's list.
+func TestMergeClusterUpstreamOAuthPaths(t *testing.T) {
+	p := &Parser{}
+	parse := func(cfg map[string]interface{}) *OAuthConfig {
+		t.Helper()
+		conf, err := p.parseRawConfig(buildAny(t, cfg))
+		if err != nil {
+			t.Fatalf("parseRawConfig: %v", err)
+		}
+		return conf
+	}
+	parent := parse(upstreamOAuthClusterConfig([]interface{}{"/oauth/authorize", "/oauth/token"}))
+
+	merged := p.Merge(parent, parse(baseConfig())).(*OAuthConfig)
+	if got := merged.Clusters["trimnews"].UpstreamOAuthPaths; !slices.Equal(got, []string{"/oauth/authorize", "/oauth/token"}) {
+		t.Errorf("parent only: UpstreamOAuthPaths = %v, want the parent list", got)
+	}
+
+	merged = p.Merge(parent, parse(upstreamOAuthClusterConfig([]interface{}{"/oauth/revoke"}))).(*OAuthConfig)
+	if got := merged.Clusters["trimnews"].UpstreamOAuthPaths; !slices.Equal(got, []string{"/oauth/authorize", "/oauth/token", "/oauth/revoke"}) {
+		t.Errorf("child adds: UpstreamOAuthPaths = %v, want parent entries then the child's", got)
+	}
+	if got := parent.Clusters["trimnews"].UpstreamOAuthPaths; !slices.Equal(got, []string{"/oauth/authorize", "/oauth/token"}) {
+		t.Errorf("Merge modified the parent list: %v", got)
+	}
+
+	childOnly := baseConfig()
+	childOnly["clusters"] = map[string]interface{}{
+		"other": map[string]interface{}{"upstream_oauth_paths": []interface{}{"/oauth/authorize"}},
+	}
+	merged = p.Merge(parse(baseConfig()), parse(childOnly)).(*OAuthConfig)
+	if got := merged.Clusters["other"].UpstreamOAuthPaths; !slices.Equal(got, []string{"/oauth/authorize"}) {
+		t.Errorf("child-only cluster: UpstreamOAuthPaths = %v, want the child list", got)
+	}
+}

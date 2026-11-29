@@ -95,6 +95,7 @@ type ClientConfig struct {
 	Prefix                string     `yaml:"prefix"`
 	PrefixRewrite         string     `yaml:"prefix_rewrite,omitempty"`
 	ExcludePaths          []string   `yaml:"exclude_paths,omitempty"`
+	UpstreamOAuthPaths    []string   `yaml:"upstream_oauth_paths,omitempty"`    // Exact /oauth/ paths served by this client's upstream, not the gateway
 	WebSocketExcludePaths []string   `yaml:"websocket_exclude_paths,omitempty"` // WebSocket paths that skip auth
 	SsoInjection          bool       `yaml:"sso_injection,omitempty"`
 	SsoAppURL             string     `yaml:"sso_appurl,omitempty"`
@@ -230,6 +231,35 @@ func validateClientMCP(client ClientConfig) error {
 	}
 	if path != strings.TrimRight(u.Path, "/") {
 		return fmt.Errorf("client %q: mcp.path %q must equal the path of mcp.resource %q", client.ID, mcp.Path, mcp.Resource)
+	}
+	return nil
+}
+
+// validateClientUpstreamOAuthPaths checks a client's upstream_oauth_paths.
+// Requests under /oauth/ reach this client's cluster only when the client owns
+// the whole domain (prefix "/"). Only the shape is checked here; the filter's
+// config parser rejects the gateway's own /oauth/ endpoints, so a typo fails
+// here instead of NACKing the listener update in Envoy.
+func validateClientUpstreamOAuthPaths(client ClientConfig) error {
+	if len(client.UpstreamOAuthPaths) == 0 {
+		return nil
+	}
+	if client.Prefix != "/" {
+		return fmt.Errorf("client %q: upstream_oauth_paths requires prefix \"/\" so /oauth/ requests route to this client", client.ID)
+	}
+	seen := make(map[string]bool, len(client.UpstreamOAuthPaths))
+	for _, path := range client.UpstreamOAuthPaths {
+		switch {
+		case !strings.HasPrefix(path, "/oauth/") || path == "/oauth/":
+			return fmt.Errorf("client %q: upstream_oauth_paths entry %q must be a path under /oauth/", client.ID, path)
+		case strings.ContainsAny(path, "?#%"):
+			return fmt.Errorf("client %q: upstream_oauth_paths entry %q must not contain ?, # or %%", client.ID, path)
+		case isNonCanonicalPath(path):
+			return fmt.Errorf("client %q: upstream_oauth_paths entry %q must not contain //, ;, \\ or dot-segments", client.ID, path)
+		case seen[path]:
+			return fmt.Errorf("client %q: upstream_oauth_paths lists %q twice", client.ID, path)
+		}
+		seen[path] = true
 	}
 	return nil
 }
@@ -684,6 +714,9 @@ func LoadConfig(path string) (*GatewayConfig, error) {
 			return nil, fmt.Errorf("client.address is required for client %s", client.ID)
 		}
 		if err := validateClientMCP(client); err != nil {
+			return nil, err
+		}
+		if err := validateClientUpstreamOAuthPaths(client); err != nil {
 			return nil, err
 		}
 		if err := validateClientRequestHeaders(client); err != nil {

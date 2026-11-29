@@ -1971,6 +1971,106 @@ clients:
 	}
 }
 
+// TestLoadConfigUpstreamOAuthPaths verifies the shape checks on a client's
+// upstream_oauth_paths and that it requires prefix "/".
+func TestLoadConfigUpstreamOAuthPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	load := func(t *testing.T, client string) (*GatewayConfig, error) {
+		t.Helper()
+		os.Clearenv()
+		path := filepath.Join(tmpDir, strings.ReplaceAll(t.Name(), "/", "_")+".yaml")
+		content := `
+plugin:
+  library_path: /app/filter.so
+providers:
+  keycloak:
+    issuer_url: https://sso.example/realms/pl
+    client_id: gateway
+    client_secret: secret
+default_provider: keycloak
+clients:
+` + client
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		return LoadConfig(path)
+	}
+
+	t.Run("valid list with prefix / loads", func(t *testing.T) {
+		cfg, err := load(t, `
+  - id: trimnews
+    address: app.internal
+    port: 8080
+    prefix: /
+    upstream_oauth_paths: [/oauth/authorize, /oauth/token, /oauth/revoke]
+    exclude_paths: [/oauth/token, /oauth/revoke]
+`)
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := cfg.Clients[0].UpstreamOAuthPaths; strings.Join(got, " ") != "/oauth/authorize /oauth/token /oauth/revoke" {
+			t.Errorf("UpstreamOAuthPaths = %v", got)
+		}
+	})
+
+	t.Run("default prefix is /", func(t *testing.T) {
+		if _, err := load(t, `
+  - id: trimnews
+    address: app.internal
+    upstream_oauth_paths: [/oauth/authorize]
+`); err != nil {
+			t.Errorf("LoadConfig: %v", err)
+		}
+	})
+
+	t.Run("disabled client with invalid list is skipped", func(t *testing.T) {
+		if _, err := load(t, `
+  - id: trimnews
+    enabled: false
+    address: app.internal
+    prefix: /api
+    upstream_oauth_paths: [oauth/token]
+`); err != nil {
+			t.Errorf("LoadConfig: %v, want disabled client skipped", err)
+		}
+	})
+
+	t.Run("prefix other than /", func(t *testing.T) {
+		_, err := load(t, `
+  - id: trimnews
+    address: app.internal
+    prefix: /api
+    upstream_oauth_paths: [/oauth/token]
+`)
+		if err == nil || !strings.Contains(err.Error(), `"trimnews"`) {
+			t.Errorf("LoadConfig error = %v, want one naming client trimnews", err)
+		}
+	})
+
+	for name, paths := range map[string]string{
+		"not under /oauth/": `[oauth/token]`,
+		"bare /oauth/":      `[/oauth/]`,
+		"query":             `["/oauth/a?b"]`,
+		"fragment":          `["/oauth/a#b"]`,
+		"percent":           `["/oauth/%61"]`,
+		"double slash":      `["/oauth//a"]`,
+		"dot-segment":       `["/oauth/a/../b"]`,
+		"semicolon":         `["/oauth/a;b"]`,
+		"duplicate":         `[/oauth/token, /oauth/revoke, /oauth/token]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := load(t, `
+  - id: trimnews
+    address: app.internal
+    upstream_oauth_paths: `+paths+`
+`)
+			if err == nil || !strings.Contains(err.Error(), `"trimnews"`) {
+				t.Errorf("upstream_oauth_paths %s: error = %v, want one naming client trimnews", paths, err)
+			}
+		})
+	}
+}
+
 // TestClientConfigRequestHeadersYAML verifies request_headers unmarshals into
 // ClientConfig and is absent when not configured (issue #33).
 func TestClientConfigRequestHeadersYAML(t *testing.T) {

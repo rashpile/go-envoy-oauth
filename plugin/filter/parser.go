@@ -44,6 +44,9 @@ type ClusterConfig struct {
 	AllowedUsers          []string // Per-client allowed users (normalized to lowercase)
 	ProviderName          string   // Resolved provider name for this cluster
 	MCP                   *MCPConfig
+	// UpstreamOAuthPaths are exact /oauth/ paths served by the cluster's
+	// upstream instead of the gateway (e.g. Mastodon's /oauth/authorize).
+	UpstreamOAuthPaths []string
 }
 
 // mcpMetadataPrefix is the RFC 9728 well-known prefix for protected resource metadata.
@@ -97,6 +100,41 @@ func parseMCPScopes(raw interface{}) ([]string, error) {
 		scopes = append(scopes, scope)
 	}
 	return scopes, nil
+}
+
+// parseUpstreamOAuthPaths reads and validates a cluster upstream_oauth_paths
+// list. Absent means none. Each entry is an exact path under /oauth/ that the
+// gateway does not serve itself. Entries a normalized request path could never
+// equal, or that upstreams may resolve differently, are rejected.
+func parseUpstreamOAuthPaths(raw interface{}) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("upstream_oauth_paths must be a list")
+	}
+	var paths []string
+	for _, item := range list {
+		path, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("upstream_oauth_paths entry %v is not a string", item)
+		}
+		switch {
+		case !strings.HasPrefix(path, "/oauth/") || path == "/oauth/":
+			return nil, fmt.Errorf("upstream_oauth_paths entry %q must be a path under /oauth/", path)
+		case strings.ContainsAny(path, "?#%"):
+			return nil, fmt.Errorf("upstream_oauth_paths entry %q must not contain ?, # or %%", path)
+		case hasAmbiguousSegments(path):
+			return nil, fmt.Errorf("upstream_oauth_paths entry %q must not contain //, ;, \\ or dot-segments", path)
+		case isGatewayOAuthEndpoint(path):
+			return nil, fmt.Errorf("upstream_oauth_paths entry %q is a gateway endpoint", path)
+		case slices.Contains(paths, path):
+			return nil, fmt.Errorf("upstream_oauth_paths lists %q twice", path)
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 // parseMCPConfig reads and validates a cluster mcp block. The metadata URL is
@@ -511,6 +549,11 @@ func (p *Parser) populateConfig(conf *OAuthConfig, m map[string]interface{}) err
 					}
 					clusterConf.MCP = mcp
 				}
+				upstreamOAuthPaths, err := parseUpstreamOAuthPaths(config["upstream_oauth_paths"])
+				if err != nil {
+					return fmt.Errorf("cluster %q: %v", clusterName, err)
+				}
+				clusterConf.UpstreamOAuthPaths = upstreamOAuthPaths
 				conf.Clusters[clusterName] = clusterConf
 			}
 		}
@@ -777,6 +820,7 @@ func (p *Parser) Merge(parent interface{}, child interface{}) interface{} {
 			WebSocketExcludePaths: slices.Clone(parentClusterConfig.WebSocketExcludePaths),
 			ProviderName:          parentClusterConfig.ProviderName,
 			MCP:                   parentClusterConfig.MCP,
+			UpstreamOAuthPaths:    slices.Clone(parentClusterConfig.UpstreamOAuthPaths),
 		}
 		newConfig.Clusters[clusterName] = newClusterConfig
 	}
@@ -813,6 +857,8 @@ func (p *Parser) Merge(parent interface{}, child interface{}) interface{} {
 			if childClusterConfig.MCP != nil {
 				parentClusterConfig.MCP = childClusterConfig.MCP
 			}
+			// A child can add upstream paths but not take the parent's away.
+			parentClusterConfig.UpstreamOAuthPaths = append(parentClusterConfig.UpstreamOAuthPaths, childClusterConfig.UpstreamOAuthPaths...)
 			newConfig.Clusters[clusterName] = parentClusterConfig
 		} else {
 			// Add new cluster config
@@ -827,6 +873,7 @@ func (p *Parser) Merge(parent interface{}, child interface{}) interface{} {
 				WebSocketExcludePaths: slices.Clone(childClusterConfig.WebSocketExcludePaths),
 				ProviderName:          childClusterConfig.ProviderName,
 				MCP:                   childClusterConfig.MCP,
+				UpstreamOAuthPaths:    slices.Clone(childClusterConfig.UpstreamOAuthPaths),
 			}
 			newConfig.Clusters[clusterName] = newClusterConfig
 		}

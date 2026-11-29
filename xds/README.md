@@ -163,6 +163,7 @@ Each client in the `clients` array represents a backend service cluster.
 | `prefix` | No | `/` | URL path prefix for routing |
 | `exclude` | No | `false` | Bypass authentication for all requests to this service |
 | `exclude_paths` | No | `[]` | Path prefixes excluded from authentication (query string ignored). Paths with dot-segments or encoded separators never match; see the main README |
+| `upstream_oauth_paths` | No | `[]` | Exact paths under `/oauth/` (query ignored) that go to this client's upstream instead of the gateway, for example Mastodon's `/oauth/authorize`, `/oauth/token`, `/oauth/revoke`. They go through the normal auth flow and `exclude_paths`. Requires `prefix: /`. Entries must be longer than `/oauth/`, contain no `?`, `#`, `%`, `//`, `;`, `\` or dot-segments, and appear once. The xDS server does not check the gateway's own endpoints (`/oauth/login` and the others); the filter rejects them, so Envoy refuses the update. See [Upstream OAuth paths](../README.md#upstream-oauth-paths) |
 | `host_rewrite` | No | - | Rewrite the Host header for upstream requests |
 | `prefix_rewrite` | No | - | Rewrite path prefix for upstream requests (see [Path Rewriting](#path-rewriting)) |
 | `provider` | No | `default_provider` | Named provider to use for this client |

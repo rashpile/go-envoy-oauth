@@ -42,6 +42,36 @@ func TestIsExcludedPath(t *testing.T) {
 	}
 }
 
+func TestIsUpstreamOAuthPath(t *testing.T) {
+	listed := []string{"/oauth/authorize", "/oauth/token"}
+	tests := []struct {
+		path   string
+		listed []string
+		want   bool
+	}{
+		{"/oauth/authorize", listed, true},
+		{"/oauth/authorize?client_id=x&redirect_uri=y", listed, true},
+		{"/oauth/token", listed, true},
+		{"/oauth/authorize/", listed, false},
+		{"/oauth/authorizeX", listed, false},
+		{"/oauth/authorize/..;/x", listed, false},
+		{"/oauth//authorize", listed, false},
+		{"/oauth/authorize%2f..", listed, false},
+		{"/oauth/revoke", listed, false},
+		{"/oauth/authorize", nil, false},
+		{"/oauth/authorize", []string{}, false},
+		// a gateway endpoint never matches, even when listed by a config
+		// built without Parse
+		{"/oauth/login", []string{"/oauth/login"}, false},
+		{"/oauth/assets/x", []string{"/oauth/assets/x"}, false},
+	}
+	for _, tt := range tests {
+		if got := isUpstreamOAuthPath(tt.path, tt.listed); got != tt.want {
+			t.Errorf("isUpstreamOAuthPath(%q, %v) = %v, want %v", tt.path, tt.listed, got, tt.want)
+		}
+	}
+}
+
 func TestIsExcludedPathIgnoresEmptyEntries(t *testing.T) {
 	if isExcludedPath("/anything", []string{""}) {
 		t.Error("an empty exclude entry must not match every path")

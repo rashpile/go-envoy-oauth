@@ -210,6 +210,13 @@ func createHTTPConnectionManager(config *GatewayConfig) (*anypb.Any, error) {
 			}
 			clientConfig["exclude_paths"] = excludePathsInterface
 		}
+		if len(client.UpstreamOAuthPaths) > 0 {
+			upstreamOAuthPathsInterface := make([]interface{}, len(client.UpstreamOAuthPaths))
+			for i, path := range client.UpstreamOAuthPaths {
+				upstreamOAuthPathsInterface[i] = path
+			}
+			clientConfig["upstream_oauth_paths"] = upstreamOAuthPathsInterface
+		}
 		// Add sso_injection configuration
 		// Only add if explicitly set to true (default is false)
 		if client.SsoInjection {

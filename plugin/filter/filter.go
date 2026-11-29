@@ -431,8 +431,10 @@ func (f *Filter) handleUnauthenticatedRequest(header api.RequestHeaderMap, path 
 
 func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHeaderMap, path string, traceID string) api.StatusType {
 
-	// Handle OAuth endpoints
-	if strings.HasPrefix(path, "/oauth/") {
+	// Handle OAuth endpoints. A path listed in the cluster's
+	// upstream_oauth_paths belongs to the upstream and takes the normal flow;
+	// f.cluster is set by DecodeHeaders before this runs.
+	if strings.HasPrefix(path, "/oauth/") && !f.isUpstreamOAuthPath(path, f.cluster) {
 		status := f.handleOAuthEndpoints(header, path)
 		return status
 	}
@@ -649,6 +651,35 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 	return f.handleAuthSuccess(header, session)
 }
 
+// gatewayOAuthEndpoints is the set of exact /oauth/ paths the gateway serves
+// itself. handleOAuthEndpoints answers 404 for any path outside this set (and
+// outside gatewayOAuthAssetsPrefix) before it reaches its switch, so a new
+// endpoint added to the switch must also be added here, or it stays
+// unreachable. Config validation uses the same set to stop a cluster from
+// handing a gateway endpoint to its upstream. /oauth/llms.txt is reserved even
+// when enable_llms_txt is false.
+var gatewayOAuthEndpoints = map[string]bool{
+	"/oauth/login":            true,
+	"/oauth/callback":         true,
+	"/oauth/logout":           true,
+	"/oauth/welcome":          true,
+	"/oauth/user":             true,
+	"/oauth/consent":          true,
+	"/oauth/offline":          true,
+	"/oauth/offline-callback": true,
+	"/oauth/access-denied":    true,
+	"/oauth/llms.txt":         true,
+}
+
+// gatewayOAuthAssetsPrefix is the path prefix of the gateway's static assets.
+const gatewayOAuthAssetsPrefix = "/oauth/assets/"
+
+// isGatewayOAuthEndpoint reports whether p (without query) is served by the
+// gateway itself.
+func isGatewayOAuthEndpoint(p string) bool {
+	return gatewayOAuthEndpoints[p] || strings.HasPrefix(p, gatewayOAuthAssetsPrefix)
+}
+
 // handleOAuthEndpoints processes OAuth-related endpoints
 func (f *Filter) handleOAuthEndpoints(header api.RequestHeaderMap, path string) api.StatusType {
 	// Extract the base path without query parameters
@@ -663,6 +694,10 @@ func (f *Filter) handleOAuthEndpoints(header api.RequestHeaderMap, path string) 
 		zap.String("base_path", basePath),
 		zap.String("full_path", path),
 		zap.String("trace_id", traceID))
+
+	if !isGatewayOAuthEndpoint(basePath) {
+		return f.handleAuthFailure(404, "Not Found: Unknown OAuth endpoint")
+	}
 
 	switch {
 	case basePath == "/oauth/login":
@@ -685,7 +720,7 @@ func (f *Filter) handleOAuthEndpoints(header api.RequestHeaderMap, path string) 
 		return f.handleAccessDeniedPage(header)
 	case basePath == "/oauth/llms.txt" && f.config.EnableLLMsTxt:
 		return f.handleLLMsTxt(header)
-	case strings.HasPrefix(basePath, "/oauth/assets/"):
+	case strings.HasPrefix(basePath, gatewayOAuthAssetsPrefix):
 		return f.handleAssets(header)
 	default:
 		return f.handleAuthFailure(404, "Not Found: Unknown OAuth endpoint")
@@ -924,6 +959,14 @@ func (f *Filter) isPathExcluded(path, cluster string) bool {
 	}
 
 	return false
+}
+
+// isUpstreamOAuthPath reports whether path is one of the cluster's
+// upstream_oauth_paths: an /oauth/ path that goes through the cluster's normal
+// exclusion and authentication flow instead of the gateway's own endpoints.
+func (f *Filter) isUpstreamOAuthPath(path, cluster string) bool {
+	clusterConfig, ok := f.config.Clusters[cluster]
+	return ok && isUpstreamOAuthPath(path, clusterConfig.UpstreamOAuthPaths)
 }
 
 func (f *Filter) extractBearerToken(header api.RequestHeaderMap) string {

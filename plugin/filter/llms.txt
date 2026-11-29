@@ -41,7 +41,15 @@ All roles benefit from sections 2 (endpoint reference), 8 (workflows), and
 
 All endpoints are mounted under `/oauth/`. Paths under this prefix bypass
 cluster authentication checks — they are the gateway's own endpoints, not
-your upstream's.
+your upstream's. Unknown paths under it get `404`.
+
+The exception is a cluster's `upstream_oauth_paths` (section 10.2): exact
+paths under `/oauth/` (for example `/oauth/authorize`, `/oauth/token`) that
+belong to that cluster's upstream. Matching ignores the query string. A
+listed path does not skip authentication: it goes through the cluster's
+normal exclusion rules and session, bearer and API-key checks, then to the
+upstream, so it can answer `302` to `/oauth/login` or `401` like any other
+protected path. The gateway's own endpoints below cannot be listed.
 
 ### `GET /oauth/login`
 
@@ -632,6 +640,7 @@ set.
 | `provider` | string | (`default_provider`) | Provider this cluster authenticates against |
 | `allowed_users` | string[] | empty | Usernames permitted on this cluster (matched against preferred_username, case-insensitive). Use `["*"]` to allow any authenticated user. If empty, the user must match the resolved provider's `allowed_users`; otherwise access is denied. |
 | `mcp` | object | (none) | `{path, resource, scopes}`: bearer-only OAuth protected resource on `path`, token `aud` must contain `resource`; optional `scopes` are advertised, not enforced (section 3.4) |
+| `upstream_oauth_paths` | string[] | empty | Exact paths under `/oauth/` (query ignored) that go to this cluster's upstream through its normal auth flow and exclusions instead of the gateway (section 2). Listing a gateway endpoint fails the config load |
 
 Operators may set `enabled: false` on a client in the gateway YAML; such clients are filtered out at the xDS layer and never appear in the `clusters` map below.
 

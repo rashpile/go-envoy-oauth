@@ -1250,3 +1250,81 @@ func TestBothListsNilDenies(t *testing.T) {
 		t.Error("isUserPermitted must deny when both provider and cluster AllowedUsers are nil")
 	}
 }
+
+// switchOAuthEndpoints lists every exact path the handleOAuthEndpoints switch
+// dispatches. Keep it in sync with the switch: the test below checks that the
+// reserved set is exactly this list, so the set is never smaller than what the
+// gateway serves.
+var switchOAuthEndpoints = []string{
+	"/oauth/login",
+	"/oauth/callback",
+	"/oauth/logout",
+	"/oauth/welcome",
+	"/oauth/user",
+	"/oauth/consent",
+	"/oauth/offline",
+	"/oauth/offline-callback",
+	"/oauth/access-denied",
+	"/oauth/llms.txt",
+}
+
+// TestGatewayOAuthEndpointsReserved pins the reserved set against the
+// handleOAuthEndpoints switch and checks that paths an upstream may claim are
+// not reserved.
+func TestGatewayOAuthEndpointsReserved(t *testing.T) {
+	for _, p := range switchOAuthEndpoints {
+		if !isGatewayOAuthEndpoint(p) {
+			t.Errorf("isGatewayOAuthEndpoint(%q) = false, want true", p)
+		}
+	}
+	if len(gatewayOAuthEndpoints) != len(switchOAuthEndpoints) {
+		t.Errorf("gatewayOAuthEndpoints has %d entries, switch handles %d: keep them in sync",
+			len(gatewayOAuthEndpoints), len(switchOAuthEndpoints))
+	}
+	for _, p := range []string{"/oauth/assets/x", "/oauth/assets/sso.js"} {
+		if !isGatewayOAuthEndpoint(p) {
+			t.Errorf("isGatewayOAuthEndpoint(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{"/oauth/authorize", "/oauth/token", "/oauth/revoke", "/oauth/assets", "/oauth/", "/oauth/loginX"} {
+		if isGatewayOAuthEndpoint(p) {
+			t.Errorf("isGatewayOAuthEndpoint(%q) = true, want false", p)
+		}
+	}
+}
+
+// TestHandleOAuthEndpointsUnreservedPathIs404 checks the guard at the top of
+// handleOAuthEndpoints: unknown paths and /oauth/llms.txt with llms disabled
+// get the 404, while a reserved, enabled endpoint is still dispatched.
+func TestHandleOAuthEndpointsUnreservedPathIs404(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		enableLLMs bool
+		wantStatus int
+	}{
+		{name: "unknown path", path: "/oauth/x", wantStatus: 404},
+		{name: "unknown path with query", path: "/oauth/authorize?client_id=x", wantStatus: 404},
+		{name: "llms.txt disabled", path: "/oauth/llms.txt", wantStatus: 404},
+		{name: "llms.txt enabled", path: "/oauth/llms.txt", enableLLMs: true, wantStatus: 200},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := &captureDecoderCallbacks{}
+			f := buildCallbackFilter(&captureCallbacks{decoder: dec})
+			f.config.EnableLLMsTxt = tc.enableLLMs
+			hdr := &capturingHeaderMap{headers: map[string]string{":path": tc.path, ":method": "GET"}}
+
+			result := f.handleOAuthEndpoints(hdr, tc.path)
+			if result != api.LocalReply {
+				t.Fatalf("handleOAuthEndpoints returned %v, want api.LocalReply", result)
+			}
+			if dec.statusCode != tc.wantStatus {
+				t.Errorf("statusCode = %d, want %d", dec.statusCode, tc.wantStatus)
+			}
+			if tc.wantStatus == 404 && dec.body != "Not Found: Unknown OAuth endpoint" {
+				t.Errorf("body = %q, want the unknown-endpoint 404", dec.body)
+			}
+		})
+	}
+}

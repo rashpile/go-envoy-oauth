@@ -73,8 +73,9 @@ func (f *Filter) DecodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 		}
 	}
 
-	// Check if the path should be excluded
-	if !strings.HasPrefix(path, "/oauth/") && f.isPathExcluded(path, cluster) {
+	// Check if the path should be excluded. Under /oauth/ only the cluster's
+	// upstream_oauth_paths can be excluded; the gateway's endpoints never are.
+	if (!strings.HasPrefix(path, "/oauth/") || f.isUpstreamOAuthPath(path, cluster)) && f.isPathExcluded(path, cluster) {
 		f.logger.Debug("Path is excluded from authentication",
 			zap.String("path", sanitizePathForLogging(path)),
 			zap.String("trace_id", traceID))

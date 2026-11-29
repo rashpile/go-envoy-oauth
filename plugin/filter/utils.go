@@ -54,6 +54,23 @@ func isExcludedPath(path string, excluded []string) bool {
 	return false
 }
 
+// isUpstreamOAuthPath reports whether path (query ignored) is exactly one of
+// the listed upstream /oauth/ paths. A path with ambiguous segments never
+// matches, and neither does a gateway endpoint, even when a ClusterConfig
+// built without Parse lists one: such a request must stay with the gateway.
+func isUpstreamOAuthPath(path string, listed []string) bool {
+	p := stripQuery(path)
+	if hasAmbiguousSegments(p) || isGatewayOAuthEndpoint(p) {
+		return false
+	}
+	for _, l := range listed {
+		if p == l {
+			return true
+		}
+	}
+	return false
+}
+
 // stripQuery returns path without its query string.
 func stripQuery(path string) string {
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {

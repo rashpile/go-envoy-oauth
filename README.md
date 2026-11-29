@@ -176,6 +176,7 @@ http_filters:
 **Unreleased**
 
 - API keys (offline tokens) are also accepted as `Authorization: Bearer <key>`, besides `api-key`, `x-api-key` and `?auth-api-key=`. The gateway recognises the key by its `typ: Offline` claim, exchanges it like the other forms and does not check it against the JWKS; a failed exchange answers `401` (`302` to login for browser navigations). The `Authorization` form is checked first, so a client can send its upstream's own `api-key`/`x-api-key` alongside it. MCP paths and WebSocket upgrades do not accept API keys: there a key in `Authorization` is checked as a JWT and gets `401`.
+- New cluster option `upstream_oauth_paths`: exact `/oauth/` paths that go to the cluster's upstream through its normal auth flow instead of the gateway, for apps that sign in at `/oauth/authorize` and `/oauth/token` (Mastodon). See [Upstream OAuth paths](#upstream-oauth-paths).
 - Upstreams no longer receive the consumed API key. After a successful exchange on an authenticated route the gateway removes the `api-key`/`x-api-key` header holding the key and the `auth-api-key` query parameter (also with `redirect=false`); the upstream gets only the access token. Excluded paths forward the key unchanged, and so do MCP paths and WebSocket upgrades for an `api-key`/`x-api-key`/query key, which they ignore. When the exchange of an `api-key`/`x-api-key`/query key fails, the key is left in place and the request goes on to the other auth modes. Only a key taken from the query sets a session cookie and redirects; a key sent in a header is forwarded even when the URL also has an `auth-api-key` parameter.
 
 **Changes in 1.1.0**
@@ -206,6 +207,7 @@ The `clusters` section maps Envoy cluster names to per-cluster auth settings.
 | `add_token` | boolean | false | Add `Authorization: Bearer <token>` header to upstream requests |
 | `allowed_users` | string[] | [] | Usernames permitted to access this cluster (matched against `preferred_username` claim, case-insensitive). Use `["*"]` to allow any authenticated user. If empty, the user must match the resolved provider's `allowed_users` to be permitted, otherwise access is denied. |
 | `mcp` | object | - | Guard `mcp.path` as an OAuth protected resource for MCP clients; see [MCP resource server](#mcp-resource-server) |
+| `upstream_oauth_paths` | string[] | [] | Exact paths under `/oauth/` that go to this cluster's upstream instead of the gateway; see [Upstream OAuth paths](#upstream-oauth-paths) |
 
 #### MCP resource server
 
@@ -246,6 +248,27 @@ clusters:
 Every refused request on the MCP path logs one `MCP request rejected` line: at Info for a request without a token (the normal first step of the sign-in), at Warn otherwise. Its fields are `host`, `path`, `status`, `reason` (`no_token`, `verify_failed`, `claims_decode`, `no_subject`, `user_not_allowed`, `ambiguous_path`, `provider_down`), `error`, and the token's `azp`, `iss` and `aud` when they are known. The token itself and other claims are never logged. Read them with `docker logs envoy 2>&1 | grep "MCP request rejected"`.
 
 The metadata URL is built from `resource`, never from request headers. With the xDS server, the client must use `prefix: /` (the default) so the well-known path routes to it, and the host of `resource` must be one of the entries in the client's `domain` list (ports ignored, `*` and `*.suffix` match).
+
+#### Upstream OAuth paths
+
+The gateway serves everything under `/oauth/` itself and answers `404 Unknown OAuth endpoint` for paths it does not know. Some upstreams have their own endpoints there. Mastodon apps such as Ice Cubes sign in with `GET /oauth/authorize`, `POST /oauth/token` and `POST /oauth/revoke` at the root of the host. `upstream_oauth_paths` lists such paths for a cluster:
+
+```yaml
+clusters:
+  trimnews:
+    provider: keycloak
+    allowed_users: ["*"]
+    upstream_oauth_paths: [/oauth/authorize, /oauth/token, /oauth/revoke]
+    exclude_paths: [/oauth/token, /oauth/revoke]
+```
+
+- A listed path is an ordinary path of the cluster. Exclusions apply to it; otherwise the session, bearer and API-key checks run, the user headers are set and the request goes upstream. In the example, `/oauth/authorize` needs a gateway login (a browser is redirected to `/oauth/login` and back, other clients get `401`), and the app's token requests pass without one.
+- Matching is exact on the path without its query: `/oauth/authorize?client_id=x` matches, `/oauth/authorize/` and `/oauth/authorizeX` do not. A path with `.`/`..` segments, `//`, `;`, `\` or percent-encoding never matches and stays with the gateway.
+- Every other `/oauth/` path behaves as before. Exclusions under `/oauth/` (cluster `exclude_paths`, global `exclude_paths`, cluster `exclude: true`) apply only to listed paths, so `exclude_paths: ["/oauth/"]` does not open the gateway's endpoints.
+- Each entry must start with `/oauth/`, be longer than `/oauth/`, contain no `?`, `#` or `%`, have no ambiguous segments and appear once. Listing one of the gateway's own endpoints (`/oauth/login`, `/oauth/callback`, `/oauth/logout`, `/oauth/welcome`, `/oauth/user`, `/oauth/consent`, `/oauth/offline`, `/oauth/offline-callback`, `/oauth/access-denied`, `/oauth/llms.txt` even when `enable_llms_txt` is off, anything under `/oauth/assets/`) fails the config load.
+- A per-route config can add entries to a cluster's list but cannot remove the parent's.
+
+With the xDS server, set `upstream_oauth_paths` on the client; the client must use `prefix: /` so `/oauth/` requests route to it.
 
 ### Provider Health
 
