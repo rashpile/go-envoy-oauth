@@ -51,6 +51,11 @@ normal exclusion rules and session, bearer and API-key checks, then to the
 upstream, so it can answer `302` to `/oauth/login` or `401` like any other
 protected path. The gateway's own endpoints below cannot be listed.
 
+WebSocket upgrades follow the same rule. `websocket_exclude_paths` and
+WebSocket auth (`401` instead of a redirect) apply only to listed paths. An
+upgrade to any other `/oauth/` path is handled by the gateway like a plain
+request: an endpoint below answers it, an unknown path gets `404`.
+
 ### `GET /oauth/login`
 
 Initiates the OAuth authorization-code flow. Redirects the browser to the

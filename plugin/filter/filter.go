@@ -434,7 +434,7 @@ func (f *Filter) handleDecodeHeaders(ctx context.Context, header api.RequestHead
 	// Handle OAuth endpoints. A path listed in the cluster's
 	// upstream_oauth_paths belongs to the upstream and takes the normal flow;
 	// f.cluster is set by DecodeHeaders before this runs.
-	if strings.HasPrefix(path, "/oauth/") && !f.isUpstreamOAuthPath(path, f.cluster) {
+	if f.isGatewayOAuthPath(path, f.cluster) {
 		status := f.handleOAuthEndpoints(header, path)
 		return status
 	}
@@ -967,6 +967,13 @@ func (f *Filter) isPathExcluded(path, cluster string) bool {
 func (f *Filter) isUpstreamOAuthPath(path, cluster string) bool {
 	clusterConfig, ok := f.config.Clusters[cluster]
 	return ok && isUpstreamOAuthPath(path, clusterConfig.UpstreamOAuthPaths)
+}
+
+// isGatewayOAuthPath reports whether path belongs to the gateway itself: under
+// /oauth/ and not listed exactly in the cluster's upstream_oauth_paths. Every
+// branch on /oauth/ in the request path uses it, so the boundary is stated once.
+func (f *Filter) isGatewayOAuthPath(path, cluster string) bool {
+	return strings.HasPrefix(path, "/oauth/") && !f.isUpstreamOAuthPath(path, cluster)
 }
 
 func (f *Filter) extractBearerToken(header api.RequestHeaderMap) string {

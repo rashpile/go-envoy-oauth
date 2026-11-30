@@ -45,6 +45,7 @@ Thumbs.db
 .workspaces/
 docs/superpowers/
 docs/plans/
+docs/backlog/
 
 # revmux review archive; keep only the project review profile
 .revmux/*

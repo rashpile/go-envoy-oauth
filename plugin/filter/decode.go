@@ -3,7 +3,6 @@ package filter
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/envoyproxy/envoy/contrib/golang/common/go/api"
@@ -75,15 +74,17 @@ func (f *Filter) DecodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 
 	// Check if the path should be excluded. Under /oauth/ only the cluster's
 	// upstream_oauth_paths can be excluded; the gateway's endpoints never are.
-	if (!strings.HasPrefix(path, "/oauth/") || f.isUpstreamOAuthPath(path, cluster)) && f.isPathExcluded(path, cluster) {
+	if !f.isGatewayOAuthPath(path, cluster) && f.isPathExcluded(path, cluster) {
 		f.logger.Debug("Path is excluded from authentication",
 			zap.String("path", sanitizePathForLogging(path)),
 			zap.String("trace_id", traceID))
 		return api.Continue
 	}
 
-	// Check if this is a WebSocket upgrade request
-	isWebSocket := f.isWebSocketUpgrade(header)
+	// Check if this is a WebSocket upgrade request. The /oauth/ boundary holds
+	// for upgrades too: a gateway path skips websocket_exclude_paths and
+	// WebSocket auth and goes to handleDecodeHeaders like a plain request.
+	isWebSocket := f.isWebSocketUpgrade(header) && !f.isGatewayOAuthPath(path, cluster)
 	if isWebSocket {
 		f.logger.Debug("WebSocket upgrade request detected",
 			zap.String("path", sanitizePathForLogging(path)),

@@ -806,6 +806,14 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 			}},
 		{name: "websocket upgrade with bearer", path: "/ws", configure: noMCP,
 			headers: map[string]string{"connection": "Upgrade", "upgrade": "websocket"}},
+		{name: "listed upstream oauth path websocket upgrade", path: "/oauth/authorize",
+			configure: func(f *Filter) {
+				noMCP(f)
+				cc := f.config.Clusters["pack"]
+				cc.UpstreamOAuthPaths = []string{"/oauth/authorize"}
+				f.config.Clusters["pack"] = cc
+			},
+			headers: map[string]string{"connection": "Upgrade", "upgrade": "websocket"}},
 		{name: "offline bearer api key exchange", path: "/lessons",
 			configure: func(f *Filter) {
 				noMCP(f)
@@ -857,4 +865,38 @@ func TestDecodeHeadersValidatesTokensOffTheRequestThread(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDecodeHeadersGatewayOAuthUpgradeSkipsTokenValidation checks that a
+// WebSocket upgrade with a Bearer token to a gateway /oauth/ path goes off the
+// request thread and gets the gateway 404 without waiting on token
+// validation: h.release stays open until cleanup.
+func TestDecodeHeadersGatewayOAuthUpgradeSkipsTokenValidation(t *testing.T) {
+	h := &blockingHandler{release: make(chan struct{}), sess: aliceSession()}
+	t.Cleanup(func() { close(h.release) })
+	f, dec := newMCPGuardFilter(t, h)
+	f.config.EnableBearerToken = true
+	cc := f.config.Clusters["pack"]
+	cc.MCP = nil
+	f.config.Clusters["pack"] = cc
+	hdr := wsUpgradeTo("/oauth/x")
+	hdr.headers["authorization"] = "Bearer ok"
+
+	returned := make(chan api.StatusType, 1)
+	go func() { returned <- f.DecodeHeaders(hdr, true) }()
+	select {
+	case status := <-returned:
+		if status != api.Running {
+			t.Fatalf("DecodeHeaders = %v, want api.Running", status)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DecodeHeaders blocked on the request thread")
+	}
+
+	select {
+	case <-dec.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply: the gateway /oauth/ path waited on token validation")
+	}
+	assertUnknownOAuthEndpoint(t, api.LocalReply, dec)
 }
