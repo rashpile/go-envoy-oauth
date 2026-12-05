@@ -381,7 +381,7 @@ envoy -c envoy-xds.yaml
 Or with Docker:
 ```bash
 docker run --network host -v $(pwd):/app -v $(pwd)/../:/plugin \
-  envoyproxy/envoy:v1.39-latest \
+  envoyproxy/envoy:contrib-v1.40.2 \
   -c /app/envoy-xds.yaml
 ```
 
@@ -429,6 +429,6 @@ The XDS server watches `gateway-auth.yaml` for changes. When you modify the file
 
 ## Dependencies
 
-- Go 1.23+
-- Envoy v1.39.x (must match the Go SDK version pinned in the parent `go.mod`)
+- Go 1.27+
+- Envoy v1.40.x (contrib build; must match the Go SDK version pinned in the parent `go.mod`)
 - go-envoy-oauth plugin (built from parent project)
