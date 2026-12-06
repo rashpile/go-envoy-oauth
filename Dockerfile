@@ -20,7 +20,7 @@ ENV GOFLAGS=-buildvcs=false
 RUN go build -o /output/go-envoy-oauth.so -buildmode=c-shared ./plugin/libgolang
 
 # Final stage
-FROM alpine:3.19
+FROM alpine:3.25
 
 # Label the image with standard OCI annotations
 LABEL org.opencontainers.image.source="https://gitea.rashpile.net/pkoptilin/go-envoy-oauth"

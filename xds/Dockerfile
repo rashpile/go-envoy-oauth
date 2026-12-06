@@ -20,7 +20,7 @@ ENV GOFLAGS=-buildvcs=false
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /output/xds-server ./app
 
 # Final stage
-FROM alpine:3.19
+FROM alpine:3.25
 
 # Label the image with standard OCI annotations
 LABEL org.opencontainers.image.source="https://gitea.rashpile.net/pkoptilin/go-envoy-oauth"

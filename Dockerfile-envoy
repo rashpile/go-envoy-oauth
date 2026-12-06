@@ -11,8 +11,11 @@ COPY plugin/ ./plugin/
 ENV GOFLAGS=-buildvcs=false
 RUN go build -o /output/go-envoy-oauth.so -buildmode=c-shared ./plugin/libgolang
 
-# Build XDS server
-FROM golang:1.27-bookworm AS xds-builder
+# Build XDS server. Pure Go (CGO_ENABLED=0), so it cross-compiles on the build
+# host for each target platform instead of running the compiler under QEMU.
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS xds-builder
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /app
 
@@ -22,7 +25,7 @@ RUN go mod download
 COPY xds/app/ ./app/
 
 ENV GOFLAGS=-buildvcs=false
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /output/xds-server ./app
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o /output/xds-server ./app
 
 # Final stage - bundle everything into Envoy image
 FROM envoyproxy/envoy:contrib-v1.40.2

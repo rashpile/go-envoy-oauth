@@ -32,12 +32,22 @@ jobs:
         with:
           go-version: '1.27'
           cache: true
+          cache-dependency-path: |
+            go.sum
+            xds/go.sum
 
       - name: Install dependencies
         run: go mod download
 
       - name: Run tests
         run: go test -v ./...
+
+      # xds/ is a separate Go module, so ./... above does not reach it.
+      - name: Vet and test xds
+        working-directory: xds
+        run: |
+          go vet ./...
+          go test -v ./...
 
   build-and-push:
     name: Build and Push Image
