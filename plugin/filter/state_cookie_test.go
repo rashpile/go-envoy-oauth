@@ -263,6 +263,10 @@ func TestOfflineStateCookieRoundTrip(t *testing.T) {
 	if len(cookies) != 1 || !strings.HasPrefix(cookies[0], cookieHeader(state, secret)+";") || !strings.Contains(cookies[0], "Path=/oauth/offline-callback") {
 		t.Fatalf("Set-Cookie = %v, want the state cookie on /oauth/offline-callback", cookies)
 	}
+	// The redirect carries a one-time state: a stored copy would replay it.
+	if got := headers["Cache-Control"]; len(got) != 1 || got[0] != "no-store" {
+		t.Errorf("Cache-Control = %v, want [no-store]", got)
+	}
 
 	if err := f.sessionStore.Store(&session.Session{
 		ID:        state,

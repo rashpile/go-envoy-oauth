@@ -1111,6 +1111,38 @@ func assertRestartResponse(t *testing.T, dec *captureDecoderCallbacks) {
 	}
 }
 
+// TestHandleRedirectIsNotStored verifies that every filter redirect carries
+// Cache-Control: no-store. A login redirect holds a one-time OAuth state; a
+// browser that stored it reused it on a history load (restored tab, back
+// button) without revalidating and replayed a state consumed the day before,
+// which ended in "Invalid or expired state parameter" even after a restart.
+func TestHandleRedirectIsNotStored(t *testing.T) {
+	cases := []struct {
+		name    string
+		url     string
+		cookies []string
+	}{
+		{name: "login to IdP with state cookie", url: "https://idp.example/auth?state=abc", cookies: []string{"oauth_state_x=secret"}},
+		{name: "restart to login", url: "/oauth/login", cookies: []string{oauthRestartCookie}},
+		{name: "no cookies", url: "/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := &captureDecoderCallbacks{}
+			f := buildCallbackFilter(&captureCallbacks{decoder: dec})
+
+			f.handleRedirect(tc.url, tc.cookies...)
+
+			if dec.statusCode != 302 {
+				t.Fatalf("statusCode = %d, want 302", dec.statusCode)
+			}
+			if got := dec.headers["Cache-Control"]; len(got) != 1 || got[0] != "no-store" {
+				t.Errorf("Cache-Control = %v, want [no-store]", got)
+			}
+		})
+	}
+}
+
 // TestHandleCallbackRestartsOnMissingPendingAuth verifies that a callback with a
 // state param whose pending-auth entry is missing triggers a 302 restart to
 // "/oauth/login" with the oauth_restart=1 cookie when no restart cookie is

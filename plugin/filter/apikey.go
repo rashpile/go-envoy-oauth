@@ -84,6 +84,8 @@ func (f *Filter) attachOfflineStateCookie(headers map[string][]string) bool {
 		return false
 	}
 	headers["Set-Cookie"] = append(headers["Set-Cookie"], f.stateSetCookie(state, bindingSecret, offlineCallback, stateCookieMaxAge))
+	// Like handleRedirect: a stored copy of this redirect would replay its one-time state.
+	headers["Cache-Control"] = []string{"no-store"}
 	return true
 }
 

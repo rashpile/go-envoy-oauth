@@ -378,9 +378,13 @@ func (f *Filter) handleRedirect(url string, cookieValues ...string) api.StatusTy
 		zap.String("url", url),
 		zap.Int("cookies", len(cookies)))
 
+	// no-store: a login redirect carries a one-time OAuth state. A stored copy
+	// is reused on history loads (restored tab, back button) without
+	// revalidation and replays a state that no longer exists.
 	headers := map[string][]string{
-		"Location":     {url},
-		"Content-Type": {"text/html"},
+		"Location":      {url},
+		"Content-Type":  {"text/html"},
+		"Cache-Control": {"no-store"},
 	}
 	if len(cookies) > 0 {
 		headers["Set-Cookie"] = cookies
